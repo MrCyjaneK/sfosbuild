@@ -122,6 +122,17 @@ func TestParseArgs(t *testing.T) {
 	if !cfg.Network {
 		t.Fatal("expected network")
 	}
+	if cfg.User {
+		t.Fatal("user should default off")
+	}
+
+	cfg, err = parseArgs([]string{"--user", "--network", "5.1.0.11", "aarch64", yamlPath})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.User || !cfg.Network {
+		t.Fatal("expected user and network")
+	}
 
 	cfg, err = parseArgs([]string{"--stamp", "5.1.0.11", "aarch64", yamlPath})
 	if err != nil {
@@ -963,7 +974,7 @@ func TestDockerArgs(t *testing.T) {
 		}
 	}
 
-	run := dockerRunArgs("sfosbuild:5.1.0.11-i486", "linux/386", "i486", "/proj", "/top", "/script.sh", "/cache/m_root", "/home/user", true, true, false)
+	run := dockerRunArgs("sfosbuild:5.1.0.11-i486", "linux/386", "i486", "/proj", "/top", "/script.sh", "/cache/m_root", "/home/user", "", true, true, false)
 	joined = strings.Join(run, " ")
 	for _, want := range []string{
 		"run --rm",
@@ -971,7 +982,8 @@ func TestDockerArgs(t *testing.T) {
 		"--label sfosbuild=1",
 		"--platform linux/386",
 		"-e SFOS_ARCH=i486",
-		"-v /home/user:/home/user:ro",
+		"-v /opt/_:/opt/_",
+		"-v /home/user/.cache/simplybs:/home/user/.cache/simplybs",
 		"-e SFOS_INPLACE=1",
 		"-e SFOS_SOURCE=1",
 		"/proj:/build",
@@ -988,8 +1000,17 @@ func TestDockerArgs(t *testing.T) {
 	if strings.Contains(joined, ":/out") {
 		t.Fatalf("output directory must not be bind-mounted: %s", joined)
 	}
+	if strings.Contains(joined, "-v /home/user:/home/user") {
+		t.Fatalf("home must not be mounted: %s", joined)
+	}
+	if strings.Contains(joined, "/opt/_:/opt/_:ro") || strings.Contains(joined, "/home/user/.cache/simplybs:/home/user/.cache/simplybs:ro") {
+		t.Fatalf("extra mounts should be writable: %s", joined)
+	}
+	if strings.Contains(joined, "sfos-asuser") {
+		t.Fatalf("build should stay root without --user: %s", joined)
+	}
 
-	clean := strings.Join(dockerRunArgs("sfosbuild:5.1.0.11-i486", "linux/386", "i486", "/proj", "/top", "/script.sh", "/cache/m_root", "/home/user", false, false, false), " ")
+	clean := strings.Join(dockerRunArgs("sfosbuild:5.1.0.11-i486", "linux/386", "i486", "/proj", "/top", "/script.sh", "/cache/m_root", "/home/user", "", false, false, false), " ")
 	if strings.Contains(clean, "/proj:/build") || strings.Contains(clean, "SFOS_INPLACE") || strings.Contains(clean, "SFOS_SOURCE") {
 		t.Fatalf("clean build should not mount the project: %s", clean)
 	}
@@ -1000,9 +1021,18 @@ func TestDockerArgs(t *testing.T) {
 		t.Fatalf("clean build should isolate the network: %s", clean)
 	}
 
-	online := strings.Join(dockerRunArgs("sfosbuild:5.1.0.11-i486", "linux/386", "i486", "/proj", "/top", "/script.sh", "/cache/m_root", "/home/user", false, false, true), " ")
+	online := strings.Join(dockerRunArgs("sfosbuild:5.1.0.11-i486", "linux/386", "i486", "/proj", "/top", "/script.sh", "/cache/m_root", "/home/user", "", false, false, true), " ")
 	if strings.Contains(online, "--network") {
 		t.Fatalf("--network should use the default docker network: %s", online)
+	}
+
+	asUser := dockerRunArgs("sfosbuild:5.1.0.11-i486", "linux/386", "i486", "/proj", "/top", "/script.sh", "/cache/m_root", "/home/user", "/tmp/asuser.sh", false, false, false)
+	joined = strings.Join(asUser, " ")
+	if !strings.HasSuffix(joined, "sh /usr/bin/sfos-asuser.sh sh /usr/bin/sfos-rpmbuild.sh") {
+		t.Fatalf("user build command: %s", joined)
+	}
+	if strings.Index(joined, "/tmp/asuser.sh:/usr/bin/sfos-asuser.sh:ro") > strings.Index(joined, "sfosbuild:5.1.0.11-i486") {
+		t.Fatalf("asuser setup should precede the image: %s", joined)
 	}
 }
 
@@ -1175,6 +1205,10 @@ func TestParseShellArgs(t *testing.T) {
 	if strings.Join(cmd, " ") != "sh -c pwd" {
 		t.Fatalf("cmd %v", cmd)
 	}
+	cfg, cmd, err = parseShellArgs([]string{"--user", "5.1.0.11", "i486", "id"})
+	if err != nil || !cfg.User || strings.Join(cmd, " ") != "id" {
+		t.Fatalf("user shell: %+v %v %v", cfg, cmd, err)
+	}
 	if _, _, err := parseShellArgs([]string{"5.1.0.11", "all"}); err == nil {
 		t.Fatal("expected all rejected")
 	}
@@ -1184,6 +1218,28 @@ func TestParseShellArgs(t *testing.T) {
 	cfg, cmd, err = parseShellArgs([]string{"5.1.0.11", "i486"})
 	if err != nil || len(cmd) != 0 || cfg.Arches[0] != "i486" {
 		t.Fatalf("%v %v %v", cfg, cmd, err)
+	}
+}
+
+func TestValidAccountName(t *testing.T) {
+	if !validAccountName("user") || !validAccountName("a.b-c_1") {
+		t.Fatal("expected valid names")
+	}
+	for _, name := range []string{"", "1user", "user name", "user:name", strings.Repeat("a", 33)} {
+		if validAccountName(name) {
+			t.Fatalf("expected invalid %q", name)
+		}
+	}
+}
+
+func TestPrepareHostMounts(t *testing.T) {
+	home := t.TempDir()
+	if err := prepareHostMounts(home); err != nil {
+		t.Fatal(err)
+	}
+	st, err := os.Stat(simplybsCache(home))
+	if err != nil || !st.IsDir() {
+		t.Fatalf("simplybs cache: %v %v", st, err)
 	}
 }
 
@@ -1218,12 +1274,13 @@ func TestMerRootDir(t *testing.T) {
 func TestDockerShellArgs(t *testing.T) {
 	wd := "/home/user/work/reversegearhead"
 	pwd := wd + "/libreversegearhead"
-	args := dockerShellArgs("sfosbuild:5.1.0.11-i486", "linux/386", "i486", wd, pwd, "/cache/m_root", "/home/user", []string{"uname", "-m"}, false)
+	args := dockerShellArgs("sfosbuild:5.1.0.11-i486", "linux/386", "i486", wd, pwd, "/cache/m_root", "/home/user", "", []string{"uname", "-m"}, false)
 	joined := strings.Join(args, " ")
 	for _, want := range []string{
 		"run --rm",
 		"--platform linux/386",
-		"-v /home/user:/home/user:ro",
+		"-v /opt/_:/opt/_",
+		"-v /home/user/.cache/simplybs:/home/user/.cache/simplybs",
 		"-v " + wd + ":" + wd,
 		"-v /cache/m_root:/root",
 		"-w " + pwd,
@@ -1233,16 +1290,43 @@ func TestDockerShellArgs(t *testing.T) {
 			t.Fatalf("missing %q in %s", want, joined)
 		}
 	}
+	if strings.Contains(joined, "-v /home/user:/home/user") {
+		t.Fatalf("home must not be mounted: %s", joined)
+	}
 	if strings.Contains(joined, " -t ") || strings.Contains(joined, "-it") {
 		t.Fatal("no tty")
 	}
 	if !strings.Contains(joined, " -i ") && !strings.Contains(joined, "run --rm -i") {
 		t.Fatalf("stdin should be attached: %s", joined)
 	}
-	args = dockerShellArgs("sfosbuild:5.1.0.11-i486", "linux/386", "i486", wd, pwd, "/cache/m_root", "/home/user", nil, true)
+	if strings.Contains(joined, "HOST_USER") || strings.Contains(joined, "sfos-asuser") {
+		t.Fatalf("shell should stay root without --user: %s", joined)
+	}
+	args = dockerShellArgs("sfosbuild:5.1.0.11-i486", "linux/386", "i486", wd, pwd, "/cache/m_root", "/home/user", "", nil, true)
 	joined = strings.Join(args, " ")
 	if !strings.Contains(joined, " -t") || !strings.HasSuffix(joined, " sh -i") {
 		t.Fatalf("interactive sh: %s", joined)
+	}
+
+	args = dockerShellArgs("sfosbuild:5.1.0.11-i486", "linux/386", "i486", wd, pwd, "/cache/m_root", "/home/user", "/tmp/asuser.sh", []string{"uname", "-m"}, false)
+	joined = strings.Join(args, " ")
+	tagAt := strings.Index(joined, "sfosbuild:5.1.0.11-i486")
+	userAt := strings.Index(joined, "/tmp/asuser.sh:/usr/bin/sfos-asuser.sh:ro")
+	if userAt < 0 || tagAt < 0 || userAt > tagAt {
+		t.Fatalf("asuser setup should precede the image: %s", joined)
+	}
+	for _, want := range []string{
+		"-e HOST_USER=" + hostUserName(),
+		"-e HOST_HOME=/home/user",
+		"-e HOST_UID=",
+		"-e HOST_GID=",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("missing %q in %s", want, joined)
+		}
+	}
+	if !strings.HasSuffix(joined, "sh /usr/bin/sfos-asuser.sh uname -m") {
+		t.Fatalf("user command: %s", joined)
 	}
 }
 
@@ -1416,6 +1500,10 @@ func TestUsage(t *testing.T) {
 		"--in-place",
 		"--source",
 		"--network",
+		"--user",
+		"passwordless sudo",
+		"/opt/_",
+		"simplybs",
 		"--stamp",
 		"unless --network",
 		"device ~/.sfosbuild-os-version",

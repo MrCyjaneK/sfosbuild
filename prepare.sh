@@ -49,6 +49,7 @@ zypper --non-interactive in --force-resolution \
 	patterns-sailfish-development-tools \
 	make \
 	tar \
-	spectacle
+	spectacle \
+	sudo
 
 rpm --rebuilddb || true

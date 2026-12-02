@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"os/user"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -22,7 +23,7 @@ import (
 	"time"
 )
 
-//go:embed Dockerfile bootstrap.sh prepare.sh rpmbuild.sh install-builddeps.sh
+//go:embed Dockerfile bootstrap.sh prepare.sh rpmbuild.sh install-builddeps.sh asuser.sh
 var embedded embed.FS
 
 const dockerRunLabel = "sfosbuild=1"
@@ -44,6 +45,7 @@ type config struct {
 	Source      bool // rpmbuild -ba and copy SRPMS into the output directory
 	Network     bool // rpmbuild container uses the default docker network; otherwise --network=none
 	Stamp       bool // append .<committer time>.<rev-list count>.<os version> to Release
+	User        bool // --user: container command runs as the host user, with passwordless sudo
 	ImagePrefix string
 	Root        string // $wd: directory that contains .sfosbuild/
 	WorkDir     string // host cwd, used as docker -w
@@ -210,10 +212,10 @@ Workspace:
   Walks up from the current directory looking for .sfosbuild/. That directory
   is $wd (the workspace root). If it is not found, sfosbuild exits. Every
   docker build and run is done in that workspace: image hooks come from
-  $wd/.sfosbuild/image/, and shell mounts $wd at the same path. Host $HOME
-  is mounted read-only at the same path, and container /root is bound to
-  ~/.cache/sfosbuild/<version>/<arch>/m_root, on every docker run (build
-  and shell).
+  $wd/.sfosbuild/image/, and shell mounts $wd at the same path. On every
+  docker run (build and shell), /opt/_ and ~/.cache/simplybs/ are mounted at
+  the same path, and container /root is bound to
+  ~/.cache/sfosbuild/<version>/<arch>/m_root.
 
   .sfosbuild/image/*.sh
       Run during image build, in sorted order, after the rootfs is installed
@@ -224,8 +226,9 @@ Commands:
   build (default)  Package a project with specify + rpmbuild
   deploy           ssh uname -m and /etc/os-release, build, install the RPMs for that architecture
                    device ~/.sfosbuild-os-version (x.x.x.x) overrides the probed OS version
-  shell            docker run -i -t -v $HOME:$HOME:ro -v $wd:$wd -v m_root:/root -w $PWD in the rootfs image
+  shell            docker run -i -t -v /opt/_:/opt/_ -v ~/.cache/simplybs:~/.cache/simplybs -v $wd:$wd -v m_root:/root -w $PWD in the rootfs image
                    No command -> interactive sh -i. Rebuilds the image if hooks changed.
+                   --user runs that command as the host user, with passwordless sudo.
 
 Examples:
   sfosbuild 5.1.0.11 aarch64 ./my_sfos_source/rpm/app.yaml
@@ -240,6 +243,7 @@ Options:
   --in-place           rpmbuild --build-in-place on the working tree
   --source             also build the .src.rpm and copy SRPMS to the output directory
   --network            let the rpmbuild container reach the internet
+  --user               run container commands as the host user, with passwordless sudo
   --rebuild            rebuild rootfs images even if they exist
   --stamp              append .<committer time>.<rev-list count>.<os version> to Release
   --image-prefix NAME  docker image prefix (default: sfosbuild)
@@ -260,6 +264,8 @@ entry in a yaml, that names another tar compression is rewritten to
 when they sit next to the spec. The rest of the tree is not. It then runs
 a clean rpmbuild. That container runs with --network=none unless --network
 is set. Rootfs setup and build-requires install still use the network.
+--user adds the host user in the container, grants that user passwordless
+sudo, and runs rpmbuild or the shell command as that user.
 The rootfs for a version is installed from the public release repositories
 (jolla, hotfixes, sdk, adaptation-common), not from a Platform SDK target
 tarball.
@@ -289,6 +295,8 @@ func parseFlags(args []string) (*config, []string, error) {
 			cfg.Source = true
 		case a == "--network":
 			cfg.Network = true
+		case a == "--user":
+			cfg.User = true
 		case a == "--rebuild":
 			cfg.Rebuild = true
 		case a == "--stamp":
@@ -525,13 +533,21 @@ func runShell(args []string) error {
 	if err != nil {
 		return err
 	}
-	dargs := dockerShellArgs(tag, archPlatform[arch], arch, cfg.Root, cfg.WorkDir, merRoot, home, cmd, len(cmd) == 0)
+	if err := prepareHostMounts(home); err != nil {
+		return err
+	}
+	asUserScript, cleanupUser, err := prepareUserScript(cfg.User)
+	if err != nil {
+		return err
+	}
+	defer cleanupUser()
+	dargs := dockerShellArgs(tag, archPlatform[arch], arch, cfg.Root, cfg.WorkDir, merRoot, home, asUserScript, cmd, len(cmd) == 0)
 	c := dockerCmd(dargs...)
 	c.Stdin = os.Stdin
 	return runCmd(c)
 }
 
-func dockerShellArgs(tag, platform, arch, wd, workdir, merRoot, home string, cmd []string, tty bool) []string {
+func dockerShellArgs(tag, platform, arch, wd, workdir, merRoot, home, asUserScript string, cmd []string, tty bool) []string {
 	args := []string{"run", "--rm", "-i"}
 	if tty {
 		args = append(args, "-t")
@@ -540,18 +556,19 @@ func dockerShellArgs(tag, platform, arch, wd, workdir, merRoot, home string, cmd
 		"--label", dockerRunLabel,
 		"--platform", platform,
 		"-e", "SFOS_ARCH="+arch,
-		"-v", home+":"+home+":ro",
+	)
+	args = append(args, commonMountArgs(home)...)
+	args = append(args,
 		"-v", wd+":"+wd,
 		"-v", merRoot+":/root",
 		"-w", workdir,
-		tag,
 	)
+	args = append(args, asUserDockerArgs(home, asUserScript)...)
+	args = append(args, tag)
 	if len(cmd) == 0 {
-		args = append(args, "sh", "-i")
-	} else {
-		args = append(args, cmd...)
+		cmd = []string{"sh", "-i"}
 	}
-	return args
+	return append(args, commandWithUser(asUserScript, cmd)...)
 }
 
 func parseArches(s string) ([]string, error) {
@@ -1507,7 +1524,15 @@ func buildArch(cfg *config, arch, pkgPath, meta, name, version, out, sourceTar, 
 	if err != nil {
 		return err
 	}
-	args := dockerRunArgs(tag, archPlatform[arch], arch, cfg.Project, topdir, script, merRoot, home, cfg.InPlace, cfg.Source, cfg.Network)
+	if err := prepareHostMounts(home); err != nil {
+		return err
+	}
+	asUserScript, cleanupUser, err := prepareUserScript(cfg.User)
+	if err != nil {
+		return err
+	}
+	defer cleanupUser()
+	args := dockerRunArgs(tag, archPlatform[arch], arch, cfg.Project, topdir, script, merRoot, home, asUserScript, cfg.InPlace, cfg.Source, cfg.Network)
 	if err := runCmd(dockerCmd(args...)); err != nil {
 		return fmt.Errorf("docker run: %w", err)
 	}
@@ -1552,7 +1577,7 @@ func publishRPMs(topdir, out string, source bool) error {
 	return nil
 }
 
-func dockerRunArgs(tag, platform, arch, project, topdir, script, merRoot, home string, inPlace, source, network bool) []string {
+func dockerRunArgs(tag, platform, arch, project, topdir, script, merRoot, home, asUserScript string, inPlace, source, network bool) []string {
 	workdir := "/rpmbuild"
 	args := []string{
 		"run", "--rm",
@@ -1566,8 +1591,8 @@ func dockerRunArgs(tag, platform, arch, project, topdir, script, merRoot, home s
 		"-e", "SFOS_ARCH="+arch,
 		"-e", "HOST_UID="+strconv.Itoa(os.Getuid()),
 		"-e", "HOST_GID="+strconv.Itoa(os.Getgid()),
-		"-v", home+":"+home+":ro",
 	)
+	args = append(args, commonMountArgs(home)...)
 	if inPlace {
 		workdir = "/build"
 		args = append(args,
@@ -1587,8 +1612,94 @@ func dockerRunArgs(tag, platform, arch, project, topdir, script, merRoot, home s
 	if v := os.Getenv("CERTS_VERSION"); v != "" {
 		args = append(args, "-e", "CERTS_VERSION="+v)
 	}
-	args = append(args, tag, "sh", "/usr/bin/sfos-rpmbuild.sh")
-	return args
+	args = append(args, asUserDockerArgs(home, asUserScript)...)
+	args = append(args, tag)
+	return append(args, commandWithUser(asUserScript, []string{"sh", "/usr/bin/sfos-rpmbuild.sh"})...)
+}
+
+func simplybsCache(home string) string {
+	return filepath.Join(home, ".cache", "simplybs")
+}
+
+func commonMountArgs(home string) []string {
+	cache := simplybsCache(home)
+	return []string{
+		"-v", "/opt/_:/opt/_",
+		"-v", cache + ":" + cache,
+	}
+}
+
+func prepareHostMounts(home string) error {
+	return os.MkdirAll(simplybsCache(home), 0755)
+}
+
+func asUserDockerArgs(home, script string) []string {
+	if script == "" {
+		return nil
+	}
+	return []string{
+		"-e", "HOST_UID=" + strconv.Itoa(os.Getuid()),
+		"-e", "HOST_GID=" + strconv.Itoa(os.Getgid()),
+		"-e", "HOST_USER=" + hostUserName(),
+		"-e", "HOST_HOME=" + home,
+		"-v", script + ":/usr/bin/sfos-asuser.sh:ro",
+	}
+}
+
+func commandWithUser(script string, cmd []string) []string {
+	if script == "" {
+		return cmd
+	}
+	return append([]string{"sh", "/usr/bin/sfos-asuser.sh"}, cmd...)
+}
+
+func prepareUserScript(asUser bool) (string, func(), error) {
+	if !asUser {
+		return "", func() {}, nil
+	}
+	return writeEmbeddedScript("asuser.sh")
+}
+
+func writeEmbeddedScript(name string) (string, func(), error) {
+	dir, err := os.MkdirTemp("", "sfosbuild-script-")
+	if err != nil {
+		return "", nil, err
+	}
+	cleanup := func() { os.RemoveAll(dir) }
+	data, err := embedded.ReadFile(name)
+	if err != nil {
+		cleanup()
+		return "", nil, err
+	}
+	path := filepath.Join(dir, filepath.Base(name))
+	if err := os.WriteFile(path, data, 0755); err != nil {
+		cleanup()
+		return "", nil, err
+	}
+	return path, cleanup, nil
+}
+
+func hostUserName() string {
+	u, err := user.Current()
+	if err != nil || !validAccountName(u.Username) {
+		return "sfosbuild"
+	}
+	return u.Username
+}
+
+func validAccountName(name string) bool {
+	if name == "" || len(name) > 32 {
+		return false
+	}
+	for i, c := range name {
+		switch {
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c == '_':
+		case i > 0 && (c >= '0' && c <= '9' || c == '-' || c == '.'):
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 func getenv(k, def string) string {

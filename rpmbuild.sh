@@ -2,6 +2,14 @@
 # specify (spectacle) yaml -> spec, then rpmbuild inside a Sailfish SDK target.
 set -eu
 
+as_root() {
+	if [ "$(id -u)" -eq 0 ]; then
+		"$@"
+	else
+		sudo -n "$@"
+	fi
+}
+
 SFOS_ARCH="${SFOS_ARCH:-aarch64}"
 SRC=/build
 TOP=/rpmbuild
@@ -17,7 +25,7 @@ armv7hl) RPM_TARGET=armv7hl-meego-linux ;;
 esac
 
 if ! command -v specify >/dev/null; then
-	zypper --non-interactive in --force-resolution spectacle
+	as_root zypper --non-interactive in --force-resolution spectacle
 fi
 
 mkdir -p "$TOP/SPECS" "$TOP/BUILD" "$TOP/RPMS" "$TOP/SRPMS"
@@ -68,5 +76,5 @@ rpmbuild $inplace $mode \
 # Host copies these off the /rpmbuild mount. The output directory is not
 # bind-mounted: it lives under $HOME, and VirtioFS drops that second mount.
 if [ -n "${HOST_UID:-}" ]; then
-	chown -R "${HOST_UID}:${HOST_GID:-$HOST_UID}" "$TOP/RPMS" "$TOP/SRPMS" || true
+	as_root chown -R "${HOST_UID}:${HOST_GID:-$HOST_UID}" "$TOP/RPMS" "$TOP/SRPMS" || true
 fi
