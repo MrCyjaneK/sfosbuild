@@ -303,8 +303,16 @@ Sources:
 	if _, err := os.Stat(script); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := os.Stat(filepath.Join(top, "rpm", "demo.yaml")); err != nil {
+	staged, err := os.ReadFile(filepath.Join(top, "rpm", "demo.yaml"))
+	if err != nil {
 		t.Fatal(err)
+	}
+	source, err := os.ReadFile(filepath.Join(top, "SOURCES", "demo.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(source) != string(staged) {
+		t.Fatalf("SOURCES/demo.yaml = %q", source)
 	}
 	if _, err := os.Stat(filepath.Join(top, "demo.so")); err == nil {
 		t.Fatal("should not copy project tree")
@@ -373,7 +381,7 @@ func TestPrepareStageRewritesSource0(t *testing.T) {
 	if err := os.MkdirAll(yamlDir, 0755); err != nil {
 		t.Fatal(err)
 	}
-	yaml := "Name: demo\nVersion: 1.0\nSources:\n- '%{name}-%{version}.tar.gz'\n- 'notes.txt'\n"
+	yaml := "Name: demo\nVersion: 1.0\nSources:\n- '%{name}-%{version}.tar.gz'\n- 'notes.txt'\n- 'demo.yaml'\n"
 	yamlPath := filepath.Join(yamlDir, "demo.yaml")
 	if err := os.WriteFile(yamlPath, []byte(yaml), 0644); err != nil {
 		t.Fatal(err)
@@ -401,6 +409,13 @@ func TestPrepareStageRewritesSource0(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(top, "SOURCES", "notes.txt")); err != nil {
 		t.Fatal(err)
+	}
+	source, err := os.ReadFile(filepath.Join(top, "SOURCES", "demo.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(source) != string(body) {
+		t.Fatalf("SOURCES/demo.yaml = %q", source)
 	}
 
 	specDir := filepath.Join(dir, "spec")
@@ -479,8 +494,16 @@ func TestPrepareStageSource(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer cleanup()
-	if _, err := os.Stat(filepath.Join(top, "rpm", "srcpkg.yaml")); err != nil {
+	staged, err := os.ReadFile(filepath.Join(top, "rpm", "srcpkg.yaml"))
+	if err != nil {
 		t.Fatal(err)
+	}
+	source, err := os.ReadFile(filepath.Join(top, "SOURCES", "srcpkg.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(source) != string(staged) {
+		t.Fatalf("SOURCES/srcpkg.yaml = %q", source)
 	}
 	if _, err := os.Stat(filepath.Join(top, "main.c")); err == nil {
 		t.Fatal("should not copy project tree")

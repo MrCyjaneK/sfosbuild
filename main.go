@@ -1228,6 +1228,16 @@ func prepareStage(pkgPath, meta, name, version, sourceTar, releaseSuffix string)
 		cleanup()
 		return "", "", nil, err
 	}
+	// specify adds Source100: %{name}.yaml. rpmbuild -ba reads it from
+	// _sourcedir, which is SOURCES. The file specify itself reads is the
+	// patched copy under rpm/. Write that same text after declared sources
+	// so a Sources entry of the same name cannot replace it.
+	if strings.HasSuffix(pkgPath, ".yaml") {
+		if err := os.WriteFile(filepath.Join(topdir, "SOURCES", name+".yaml"), []byte(patched), 0644); err != nil {
+			cleanup()
+			return "", "", nil, err
+		}
+	}
 	return topdir, script, cleanup, nil
 }
 

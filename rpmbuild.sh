@@ -26,6 +26,15 @@ yaml=$(echo "$TOP"/rpm/*.yaml)
 if [ -f "$yaml" ]; then
 	base=$(basename "$yaml" .yaml)
 	specify -N -n -o "$TOP/SPECS/${base}.spec" "$yaml"
+	# RpmLintIgnore makes specify write Name-rpmlintrc next to the yaml
+	# (Source101). The yaml Source100 is already in SOURCES. This file is
+	# created only now, so copy it before rpmbuild -ba looks it up.
+	if [ "${SFOS_INPLACE:-}" != 1 ]; then
+		lint="$TOP/rpm/${base}-rpmlintrc"
+		if [ -f "$lint" ]; then
+			cp -a "$lint" "$TOP/SOURCES/"
+		fi
+	fi
 fi
 spec=$(echo "$TOP"/SPECS/*.spec)
 test -f "$spec"
