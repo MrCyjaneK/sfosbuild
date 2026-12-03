@@ -1195,28 +1195,45 @@ func TestImageScriptsHash(t *testing.T) {
 }
 
 func TestParseShellArgs(t *testing.T) {
-	cfg, cmd, err := parseShellArgs([]string{"--rebuild", "5.1.0.11", "armv7a", "sh", "-c", "pwd"})
+	dir := t.TempDir()
+	yamlPath := filepath.Join(dir, "rpm", "app.yaml")
+	if err := os.MkdirAll(filepath.Dir(yamlPath), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(yamlPath, []byte("Name: app\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	cfg, cmd, err := parseShellArgs([]string{"--rebuild", "5.1.0.11", "armv7a", yamlPath, "sh", "-c", "pwd"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !cfg.Rebuild || cfg.Version != "5.1.0.11" || cfg.Arches[0] != "armv7hl" {
 		t.Fatalf("%+v", cfg)
 	}
+	if cfg.Pkg != yamlPath || cfg.Project != dir {
+		t.Fatalf("pkg %+v", cfg)
+	}
 	if strings.Join(cmd, " ") != "sh -c pwd" {
 		t.Fatalf("cmd %v", cmd)
 	}
-	cfg, cmd, err = parseShellArgs([]string{"--user", "5.1.0.11", "i486", "id"})
-	if err != nil || !cfg.User || strings.Join(cmd, " ") != "id" {
+	cfg, cmd, err = parseShellArgs([]string{"--user", "5.1.0.11", "i486", yamlPath, "id"})
+	if err != nil || !cfg.User || strings.Join(cmd, " ") != "id" || cfg.Pkg != yamlPath {
 		t.Fatalf("user shell: %+v %v %v", cfg, cmd, err)
 	}
-	if _, _, err := parseShellArgs([]string{"5.1.0.11", "all"}); err == nil {
+	if _, _, err := parseShellArgs([]string{"5.1.0.11", "all", yamlPath}); err == nil {
 		t.Fatal("expected all rejected")
 	}
 	if _, _, err := parseShellArgs([]string{"5.1.0.11"}); err == nil {
 		t.Fatal("expected missing arch")
 	}
-	cfg, cmd, err = parseShellArgs([]string{"5.1.0.11", "i486"})
-	if err != nil || len(cmd) != 0 || cfg.Arches[0] != "i486" {
+	if _, _, err := parseShellArgs([]string{"5.1.0.11", "i486"}); err == nil {
+		t.Fatal("expected missing yaml")
+	}
+	if _, _, err := parseShellArgs([]string{"5.1.0.11", "i486", "uname", "-m"}); err == nil {
+		t.Fatal("expected a yaml or spec")
+	}
+	cfg, cmd, err = parseShellArgs([]string{"5.1.0.11", "i486", yamlPath})
+	if err != nil || len(cmd) != 0 || cfg.Arches[0] != "i486" || cfg.Pkg != yamlPath {
 		t.Fatalf("%v %v %v", cfg, cmd, err)
 	}
 }
@@ -1490,6 +1507,8 @@ func TestUsage(t *testing.T) {
 	s := b.String()
 	for _, want := range []string{
 		"sfosbuild shell",
+		"<yaml> [command...]",
+		"BuildRequires",
 		".sfosbuild/",
 		".sfosbuild/image/*.sh",
 		"-v $wd:$wd",

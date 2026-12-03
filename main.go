@@ -203,7 +203,7 @@ func usage(w io.Writer) {
 	fmt.Fprint(w, `Usage:
   sfosbuild [options] <sfos-version> <arch[,arch...]|all> <yaml>
   sfosbuild build [options] <sfos-version> <arch[,arch...]|all> <yaml>
-  sfosbuild shell [options] <sfos-version> <arch> [command...]
+  sfosbuild shell [options] <sfos-version> <arch> <yaml> [command...]
   sfosbuild deploy [options] <user@host> <yaml>
 
 Build Sailfish OS RPMs, deploy to a device, or open a shell in a release rootfs.
@@ -226,16 +226,17 @@ Commands:
   build (default)  Package a project with specify + rpmbuild
   deploy           ssh uname -m and /etc/os-release, build, install the RPMs for that architecture
                    device ~/.sfosbuild-os-version (x.x.x.x) overrides the probed OS version
-  shell            docker run -i -t -v /opt/_:/opt/_ -v ~/.cache/simplybs:~/.cache/simplybs -v $wd:$wd -v m_root:/root -w $PWD in the rootfs image
-                   No command -> interactive sh -i. Rebuilds the image if hooks changed.
+  shell            docker run -i -t -v /opt/_:/opt/_ -v ~/.cache/simplybs:~/.cache/simplybs -v $wd:$wd -v m_root:/root -w $PWD
+                   Installs the package BuildRequires into the same cached image layer build uses, then starts there.
+                   No command -> interactive sh -i. Rebuilds the image if hooks or build requires changed.
                    --user runs that command as the host user, with passwordless sudo.
 
 Examples:
   sfosbuild 5.1.0.11 aarch64 ./my_sfos_source/rpm/app.yaml
   sfosbuild 5.1.0.11 all ./my_sfos_source/rpm/app.yaml
-  sfosbuild shell 5.1.0.11 aarch64
-  sfosbuild shell 5.1.0.11 i486 uname -m
-  sfosbuild shell 5.1.0.11 i486 sh -c 'pwd; ls'
+  sfosbuild shell 5.1.0.11 aarch64 ./my_sfos_source/rpm/app.yaml
+  sfosbuild shell 5.1.0.11 i486 ./my_sfos_source/rpm/app.yaml uname -m
+  sfosbuild shell 5.1.0.11 i486 ./my_sfos_source/rpm/app.yaml sh -c 'pwd; ls'
   sfosbuild deploy defaultuser@192.168.1.177 ./my_sfos_source/rpm/app.yaml
 
 Options:
@@ -252,7 +253,7 @@ Options:
 Architectures: aarch64, armv7hl (armv7a), i486, all
   shell takes a single arch (not all).
 
-The last argument is one spectacle yaml or rpm spec. A file inside rpm/
+The package argument is one spectacle yaml or rpm spec. A file inside rpm/
 packages the directory that contains rpm/. Any other file packages the
 directory that contains it. specify runs in the image to generate the
 spec. build packages the git HEAD tree as a .tar.bz2 Source0. Submodule
@@ -264,6 +265,7 @@ entry in a yaml, that names another tar compression is rewritten to
 when they sit next to the spec. The rest of the tree is not. It then runs
 a clean rpmbuild. That container runs with --network=none unless --network
 is set. Rootfs setup and build-requires install still use the network.
+shell installs those same BuildRequires, then runs the command in that image.
 --user adds the host user in the container, grants that user passwordless
 sudo, and runs rpmbuild or the shell command as that user.
 The rootfs for a version is installed from the public release repositories
@@ -407,7 +409,7 @@ func parseShellArgs(args []string) (*config, []string, error) {
 	}
 	if len(pos) < 2 {
 		usage(os.Stderr)
-		return nil, nil, fmt.Errorf("want: sfosbuild shell <sfos-version> <arch> [command...]")
+		return nil, nil, fmt.Errorf("want: sfosbuild shell <sfos-version> <arch> <yaml> [command...]")
 	}
 	if pos[1] == "all" {
 		return nil, nil, fmt.Errorf("shell needs a single arch, not all")
@@ -418,7 +420,17 @@ func parseShellArgs(args []string) (*config, []string, error) {
 		return nil, nil, err
 	}
 	cfg.Arches = []string{arch}
-	return cfg, pos[2:], nil
+	if len(pos) < 3 {
+		usage(os.Stderr)
+		return nil, nil, fmt.Errorf("want: sfosbuild shell <sfos-version> <arch> <yaml> [command...]")
+	}
+	project, pkg, err := resolveTarget(pos[2])
+	if err != nil {
+		return nil, nil, err
+	}
+	cfg.Project = project
+	cfg.Pkg = pkg
+	return cfg, pos[3:], nil
 }
 
 func withWorkspace(cfg *config) error {
@@ -524,7 +536,26 @@ func runShell(args []string) error {
 	if err := ensureImage(cfg, arch); err != nil {
 		return err
 	}
-	tag := imageTag(cfg.ImagePrefix, cfg.Root, cfg.Version, arch)
+	metaBytes, err := os.ReadFile(cfg.Pkg)
+	if err != nil {
+		return err
+	}
+	meta := string(metaBytes)
+	name := specField(meta, "Name")
+	if name == "" {
+		return fmt.Errorf("no Name: in %s", cfg.Pkg)
+	}
+	version := os.Getenv("RPM_VERSION")
+	if version == "" {
+		version = specField(meta, "Version")
+	}
+	if version == "" {
+		return fmt.Errorf("no Version: in %s (or RPM_VERSION)", cfg.Pkg)
+	}
+	tag, err := ensureBuildDepsImage(cfg, arch, cfg.Pkg, meta, name, version)
+	if err != nil {
+		return err
+	}
 	merRoot, err := ensureMerRoot(cfg.Version, arch)
 	if err != nil {
 		return err

@@ -14,12 +14,12 @@ go install github.com/mrcyjanek/sfosbuild@latest
 Usage:
   sfosbuild [options] <sfos-version> <arch[,arch...]|all> <yaml>
   sfosbuild build [options] <sfos-version> <arch[,arch...]|all> <yaml>
-  sfosbuild shell [options] <sfos-version> <arch> [command...]
+  sfosbuild shell [options] <sfos-version> <arch> <yaml> [command...]
   sfosbuild deploy [options] <user@host> <yaml>
   sfosbuild --in-place <sfos-version> <arch> <yaml>
 ```
 
-The last argument is one spectacle yaml or rpm spec, not the repository directory. A file inside `rpm/` packages the directory that contains `rpm/`. Any other file packages the directory that contains it.
+The package argument is one spectacle yaml or rpm spec, not the repository directory. A file inside `rpm/` packages the directory that contains `rpm/`. Any other file packages the directory that contains it. `shell` installs that package's BuildRequires into the image, then opens a shell or runs the command there.
 
 `--in-place` is the same working-tree rpmbuild deploy already uses. Run `make clean` and `make distclean` in the project first so a previous architecture's build cache is not packaged. Deploy installs the package it built.
 
