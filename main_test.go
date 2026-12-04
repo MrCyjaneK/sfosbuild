@@ -474,6 +474,101 @@ func TestPrepareStageRewritesSource0(t *testing.T) {
 	}
 }
 
+func TestPrepareStageOmitsMissingSpectacleSources(t *testing.T) {
+	dir := t.TempDir()
+	spec := "" +
+		"Name: picoplayer\n" +
+		"Version: 1.6.0\n" +
+		"Source0: %{name}-%{version}.tar.bz2\n" +
+		"Source100: picoplayer.yaml\n" +
+		"Source101: %{name}-rpmlintrc\n" +
+		"Source1: enable_decoders\n"
+	specPath := filepath.Join(dir, "picoplayer.spec")
+	if err := os.WriteFile(specPath, []byte(spec), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "enable_decoders"), []byte("dec"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	top, _, cleanup, err := prepareStage(specPath, spec, "picoplayer", "1.6.0", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+	body, err := os.ReadFile(filepath.Join(top, "SPECS", "picoplayer.spec"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(body)
+	if strings.Contains(text, "picoplayer.yaml") || strings.Contains(text, "rpmlintrc") {
+		t.Fatalf("spec still names spectacle sources:\n%s", text)
+	}
+	if !strings.Contains(text, "Source0: %{name}-%{version}.tar.bz2\n") || !strings.Contains(text, "Source1: enable_decoders\n") {
+		t.Fatalf("spec:\n%s", text)
+	}
+	if _, err := os.Stat(filepath.Join(top, "SOURCES", "enable_decoders")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(top, "SOURCES", "picoplayer.yaml")); err == nil {
+		t.Fatal("omitted yaml was staged")
+	}
+
+	if err := os.WriteFile(filepath.Join(dir, "picoplayer.yaml"), []byte("Name: picoplayer\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "picoplayer-rpmlintrc"), []byte("addFilter\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	top, _, cleanup, err = prepareStage(specPath, spec, "picoplayer", "1.6.0", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+	body, err = os.ReadFile(filepath.Join(top, "SPECS", "picoplayer.spec"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(body), "Source100: picoplayer.yaml\n") || !strings.Contains(string(body), "Source101: %{name}-rpmlintrc\n") {
+		t.Fatalf("spec:\n%s", body)
+	}
+	for _, name := range []string{"picoplayer.yaml", "picoplayer-rpmlintrc", "enable_decoders"} {
+		if _, err := os.Stat(filepath.Join(top, "SOURCES", name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	yamlDir := filepath.Join(dir, "yaml")
+	if err := os.MkdirAll(yamlDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	yaml := "Name: demo\nVersion: 1.0\nSources:\n- '%{name}-%{version}.tar.bz2'\n- '%{name}-rpmlintrc'\n- 'notes.txt'\n"
+	yamlPath := filepath.Join(yamlDir, "demo.yaml")
+	if err := os.WriteFile(yamlPath, []byte(yaml), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(yamlDir, "notes.txt"), []byte("notes"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	top, _, cleanup, err = prepareStage(yamlPath, yaml, "demo", "1.0", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+	staged, err := os.ReadFile(filepath.Join(top, "rpm", "demo.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(staged), "rpmlintrc") {
+		t.Fatalf("yaml still names rpmlintrc:\n%s", staged)
+	}
+	if !strings.Contains(string(staged), "- 'notes.txt'\n") {
+		t.Fatalf("yaml:\n%s", staged)
+	}
+	if _, err := os.Stat(filepath.Join(top, "SOURCES", "notes.txt")); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestPrepareStageMissingDeclaredSource(t *testing.T) {
 	dir := t.TempDir()
 	spec := "Name: ffmpeg\nVersion: 8.1.2\nSource1: enable_decoders\n"

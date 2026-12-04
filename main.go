@@ -262,7 +262,8 @@ local module git dir is fetched. update=none in .gitmodules is ignored, so
 a clean clone still packs those submodules. A spec Source0, or the first Sources
 entry in a yaml, that names another tar compression is rewritten to
 .tar.bz2. Other Source and Patch files named by the spec are copied too,
-when they sit next to the spec. The rest of the tree is not. It then runs
+when they sit next to the spec. specify's %{name}.yaml and %{name}-rpmlintrc
+tags are dropped when those files are absent. The rest of the tree is not. It then runs
 a clean rpmbuild. That container runs with --network=none unless --network
 is set. Rootfs setup and build-requires install still use the network.
 shell installs those same BuildRequires, then runs the command in that image.
@@ -1238,6 +1239,10 @@ func prepareStage(pkgPath, meta, name, version, sourceTar, releaseSuffix string)
 		}
 		patched = rewritten
 	}
+	// specify records the yaml and rpmlintrc as Source100 and Source101.
+	// A spec keeps those tags after the files are gone. Drop them before
+	// rpmbuild looks the names up.
+	patched = omitMissingSpectacleSources(patched, filepath.Dir(pkgPath), name, version)
 	if strings.HasSuffix(pkgPath, ".yaml") {
 		if err := os.MkdirAll(filepath.Join(topdir, "rpm"), 0755); err != nil {
 			cleanup()
@@ -1344,6 +1349,65 @@ func sourceFileName(raw, name, version string) string {
 	}
 	expanded := strings.NewReplacer("%{name}", name, "%{version}", version).Replace(raw)
 	return filepath.Base(expanded)
+}
+
+// omitMissingSpectacleSources drops Source and Patch entries that name the
+// spectacle yaml or rpmlintrc when that file is not next to the spec.
+// specify adds them as Source100 and Source101. They are not build inputs.
+func omitMissingSpectacleSources(meta, specDir, name, version string) string {
+	lines := strings.Split(meta, "\n")
+	out := make([]string, 0, len(lines))
+	section := ""
+	for _, line := range lines {
+		trim := strings.TrimSpace(line)
+		if trim == "" || strings.HasPrefix(trim, "#") {
+			if trim == "" {
+				section = ""
+			}
+			out = append(out, line)
+			continue
+		}
+		if m := sourceTag.FindStringSubmatch(trim); m != nil {
+			section = ""
+			if omitSpectacleFile(specDir, m[2], name, version) {
+				continue
+			}
+			out = append(out, line)
+			continue
+		}
+		key := strings.TrimSuffix(trim, ":")
+		if !strings.ContainsAny(key, " \t") && (strings.EqualFold(key, "sources") || strings.EqualFold(key, "patches")) {
+			section = strings.ToLower(key)
+			out = append(out, line)
+			continue
+		}
+		if section != "" && strings.HasPrefix(trim, "-") {
+			item := strings.Trim(strings.TrimSpace(strings.TrimPrefix(trim, "-")), `"'`)
+			if item != "" && !strings.ContainsAny(item, " \t") && omitSpectacleFile(specDir, item, name, version) {
+				continue
+			}
+			out = append(out, line)
+			continue
+		}
+		section = ""
+		out = append(out, line)
+	}
+	return strings.Join(out, "\n")
+}
+
+// omitSpectacleFile reports whether raw names the package yaml or rpmlintrc
+// and that file is not next to the spec. A present file is kept and staged.
+func omitSpectacleFile(specDir, raw, name, version string) bool {
+	base := sourceFileName(raw, name, version)
+	if base != name+".yaml" && base != name+"-rpmlintrc" {
+		return false
+	}
+	st, err := os.Stat(filepath.Join(specDir, base))
+	if err == nil && !st.IsDir() {
+		return false
+	}
+	log.Printf("source %s omitted", base)
+	return true
 }
 
 // stageDeclaredSources copies Source and Patch files that live next to the spec
