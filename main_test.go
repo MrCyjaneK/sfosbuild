@@ -1201,6 +1201,32 @@ func TestImageTag(t *testing.T) {
 	if got := sanitizeImageName("..."); got != "workspace" {
 		t.Fatal(got)
 	}
+	// A trailing dash on a path segment (github.com/ozzi-/repo) becomes "-_"
+	// once the path is flattened. Docker rejects that mix of separators.
+	const flat = "github.com_ozzi-_sensible-volume-control"
+	if got := sanitizeImageName(flat); got != "github.com_ozzi-sensible-volume-control" {
+		t.Fatal(got)
+	}
+	if got := imageTag("sfosbuild", "/src/"+flat, "5.2.0.22", "aarch64"); got != "sfosbuild_github.com_ozzi-sensible-volume-control:5.2.0.22-aarch64" {
+		t.Fatal(got)
+	}
+	for _, keep := range []string{"my_project", "my.project", "foo__bar", "foo---bar"} {
+		if got := sanitizeImageName(keep); got != keep {
+			t.Fatalf("%s sanitized to %s", keep, got)
+		}
+	}
+	for _, tc := range []struct{ in, want string }{
+		{"foo___bar", "foo-bar"},
+		{"a.-b", "a-b"},
+		{"a_.b", "a-b"},
+		{"a-_b", "a-b"},
+		{"a_-b", "a-b"},
+		{"a..b", "a-b"},
+	} {
+		if got := sanitizeImageName(tc.in); got != tc.want {
+			t.Fatalf("%s sanitized to %s, want %s", tc.in, got, tc.want)
+		}
+	}
 }
 
 func TestBuildDepsHash(t *testing.T) {

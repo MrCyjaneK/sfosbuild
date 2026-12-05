@@ -643,18 +643,62 @@ func normalizeArch(s string) (string, error) {
 	}
 }
 
-var imageNameInvalid = regexp.MustCompile(`[^a-z0-9._-]+`)
-
 func imageRepo(prefix, root string) string {
 	return prefix + "_" + sanitizeImageName(filepath.Base(root))
 }
 
+// sanitizeImageName maps a directory name to one Docker repository path
+// component. Components are lowercase alphanumerics separated by a single
+// ".", a single "_", a double "__", or a run of "-". Any other punctuation
+// run, including a mix such as "-_", becomes a single "-".
 func sanitizeImageName(s string) string {
-	s = strings.Trim(imageNameInvalid.ReplaceAllString(strings.ToLower(s), "-"), "-._")
-	if s == "" {
+	s = strings.ToLower(s)
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); {
+		if isImageAlnum(s[i]) {
+			b.WriteByte(s[i])
+			i++
+			continue
+		}
+		j := i + 1
+		for j < len(s) && !isImageAlnum(s[j]) {
+			j++
+		}
+		if validDockerSeparator(s[i:j]) {
+			b.WriteString(s[i:j])
+		} else {
+			b.WriteByte('-')
+		}
+		i = j
+	}
+	out := strings.Trim(b.String(), "-._")
+	if out == "" {
 		return "workspace"
 	}
-	return s
+	return out
+}
+
+func isImageAlnum(c byte) bool {
+	return c >= 'a' && c <= 'z' || c >= '0' && c <= '9'
+}
+
+// validDockerSeparator reports whether run is one of the separators Docker
+// allows inside a repository name: ".", "_", "__", or one or more "-".
+func validDockerSeparator(run string) bool {
+	switch run {
+	case ".", "_", "__":
+		return true
+	}
+	if run == "" {
+		return false
+	}
+	for i := 0; i < len(run); i++ {
+		if run[i] != '-' {
+			return false
+		}
+	}
+	return true
 }
 
 func imageTag(prefix, root, version, arch string) string {
