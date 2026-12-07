@@ -1077,7 +1077,6 @@ func TestDockerArgs(t *testing.T) {
 		"--label sfosbuild=1",
 		"--platform linux/386",
 		"-e SFOS_ARCH=i486",
-		"-v /opt/_:/opt/_",
 		"-v /home/user/.cache/simplybs:/home/user/.cache/simplybs",
 		"-e SFOS_INPLACE=1",
 		"-e SFOS_SOURCE=1",
@@ -1098,7 +1097,10 @@ func TestDockerArgs(t *testing.T) {
 	if strings.Contains(joined, "-v /home/user:/home/user") {
 		t.Fatalf("home must not be mounted: %s", joined)
 	}
-	if strings.Contains(joined, "/opt/_:/opt/_:ro") || strings.Contains(joined, "/home/user/.cache/simplybs:/home/user/.cache/simplybs:ro") {
+	if strings.Contains(joined, "/opt/_") {
+		t.Fatalf("/opt/_ must not be mounted: %s", joined)
+	}
+	if strings.Contains(joined, "/home/user/.cache/simplybs:/home/user/.cache/simplybs:ro") {
 		t.Fatalf("extra mounts should be writable: %s", joined)
 	}
 	if strings.Contains(joined, "sfos-asuser") {
@@ -1417,7 +1419,6 @@ func TestDockerShellArgs(t *testing.T) {
 	for _, want := range []string{
 		"run --rm",
 		"--platform linux/386",
-		"-v /opt/_:/opt/_",
 		"-v /home/user/.cache/simplybs:/home/user/.cache/simplybs",
 		"-v " + wd + ":" + wd,
 		"-v /cache/m_root:/root",
@@ -1430,6 +1431,9 @@ func TestDockerShellArgs(t *testing.T) {
 	}
 	if strings.Contains(joined, "-v /home/user:/home/user") {
 		t.Fatalf("home must not be mounted: %s", joined)
+	}
+	if strings.Contains(joined, "/opt/_") {
+		t.Fatalf("/opt/_ must not be mounted: %s", joined)
 	}
 	if strings.Contains(joined, " -t ") || strings.Contains(joined, "-it") {
 		t.Fatal("no tty")
@@ -1642,7 +1646,6 @@ func TestUsage(t *testing.T) {
 		"--network",
 		"--user",
 		"passwordless sudo",
-		"/opt/_",
 		"simplybs",
 		"--stamp",
 		"unless --network",

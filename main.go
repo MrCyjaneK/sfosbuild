@@ -213,8 +213,8 @@ Workspace:
   is $wd (the workspace root). If it is not found, sfosbuild exits. Every
   docker build and run is done in that workspace: image hooks come from
   $wd/.sfosbuild/image/, and shell mounts $wd at the same path. On every
-  docker run (build and shell), /opt/_ and ~/.cache/simplybs/ are mounted at
-  the same path, and container /root is bound to
+  docker run (build and shell), ~/.cache/simplybs/ is mounted at the same
+  path, and container /root is bound to
   ~/.cache/sfosbuild/<version>/<arch>/m_root.
 
   .sfosbuild/image/*.sh
@@ -226,7 +226,7 @@ Commands:
   build (default)  Package a project with specify + rpmbuild
   deploy           ssh uname -m and /etc/os-release, build, install the RPMs for that architecture
                    device ~/.sfosbuild-os-version (x.x.x.x) overrides the probed OS version
-  shell            docker run -i -t -v /opt/_:/opt/_ -v ~/.cache/simplybs:~/.cache/simplybs -v $wd:$wd -v m_root:/root -w $PWD
+  shell            docker run -i -t -v ~/.cache/simplybs:~/.cache/simplybs -v $wd:$wd -v m_root:/root -w $PWD
                    Installs the package BuildRequires into the same cached image layer build uses, then starts there.
                    No command -> interactive sh -i. Rebuilds the image if hooks or build requires changed.
                    --user runs that command as the host user, with passwordless sudo.
@@ -1763,7 +1763,6 @@ func simplybsCache(home string) string {
 func commonMountArgs(home string) []string {
 	cache := simplybsCache(home)
 	return []string{
-		"-v", "/opt/_:/opt/_",
 		"-v", cache + ":" + cache,
 	}
 }
