@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"embed"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -41,7 +42,7 @@ type config struct {
 	Pkg         string // spectacle yaml or spec to build
 	Output      string
 	Rebuild     bool
-	InPlace     bool // working tree via rpmbuild --build-in-place; otherwise git archive of HEAD and local submodules
+	InPlace     bool // working tree via rpmbuild --build-in-place; otherwise git archive of HEAD, its history, and local submodules
 	Source      bool // rpmbuild -ba and copy SRPMS into the output directory
 	Network     bool // rpmbuild container uses the default docker network; otherwise --network=none
 	Stamp       bool // append .<committer time>.<rev-list count>.<os version> to Release
@@ -256,10 +257,12 @@ Architectures: aarch64, armv7hl (armv7a), i486, all
 The package argument is one spectacle yaml or rpm spec. A file inside rpm/
 packages the directory that contains rpm/. Any other file packages the
 directory that contains it. specify runs in the image to generate the
-spec. build packages the git HEAD tree as a .tar.bz2 Source0. Submodule
-commits recorded in that tree are packed too. A commit that is not in the
-local module git dir is fetched. update=none in .gitmodules is ignored, so
-a clean clone still packs those submodules. A spec Source0, or the first Sources
+spec. build packages the git HEAD tree as a .tar.bz2 Source0, with a gc'd
+.git of that commit's history and no other refs. Submodule commits recorded
+in that tree are packed too, each as a clone would check them out: detached
+at the recorded commit, with that commit's history only. A commit that is not
+in the local module git dir is fetched. update=none in .gitmodules is ignored,
+so a clean clone still packs those submodules. A spec Source0, or the first Sources
 entry in a yaml, that names another tar compression is rewritten to
 .tar.bz2. Other Source and Patch files named by the spec are copied too,
 when they sit next to the spec. specify's %{name}.yaml and %{name}-rpmlintrc
@@ -955,8 +958,15 @@ func writeGitArchive(project, name, version string) (path string, cleanup func()
 		return "", nil, err
 	}
 	tree := "HEAD"
+	gitAt, branch := "", ""
 	if prefix != "" {
 		tree = "HEAD:" + strings.TrimSuffix(prefix, "/")
+	} else {
+		gitAt = name + "-" + version + "/.git"
+		branch, err = headBranch(top, "")
+		if err != nil {
+			return fail(err)
+		}
 	}
 	tarPath := filepath.Join(work, name+"-"+version+".tar")
 	tf, err := os.Create(tarPath)
@@ -964,7 +974,7 @@ func writeGitArchive(project, name, version string) (path string, cleanup func()
 		return fail(err)
 	}
 	tw := tar.NewWriter(tf)
-	archErr := archiveTree(tw, top, "", tree, name+"-"+version+"/", map[string]bool{})
+	archErr := archiveTree(tw, top, "", tree, name+"-"+version+"/", gitAt, false, branch, "", map[string]bool{})
 	closeErr := tw.Close()
 	fileErr := tf.Close()
 	if archErr != nil {
@@ -986,7 +996,14 @@ func writeGitArchive(project, name, version string) (path string, cleanup func()
 // archiveTree packs tree and any gitlinks it records. Submodule contents come
 // from the module git dir (.git/modules/...). A recorded commit that is not
 // there yet is fetched. update=none does not skip that fetch.
-func archiveTree(tw *tar.Writer, workTree, gitDir, tree, prefix string, seen map[string]bool) error {
+//
+// When gitAt is set, the archive also gets a gc'd git dir for this commit:
+// history reachable from it, tags that point into that history, and no other
+// refs. branch is the superproject branch to leave checked out; an empty
+// branch detaches HEAD. absorbed places that git dir in a superproject's
+// modules directory and writes a gitdir file in the work tree. origin is the
+// submodule URL from .gitmodules.
+func archiveTree(tw *tar.Writer, workTree, gitDir, tree, prefix, gitAt string, absorbed bool, branch, origin string, seen map[string]bool) error {
 	key := workTree + "\x00" + gitDir + "\x00" + tree
 	if seen[key] {
 		return fmt.Errorf("submodule cycle at %s", tree)
@@ -995,7 +1012,14 @@ func archiveTree(tw *tar.Writer, workTree, gitDir, tree, prefix string, seen map
 	if err := copyGitArchive(tw, workTree, gitDir, tree, prefix); err != nil {
 		return err
 	}
-	return appendSubmodules(tw, workTree, gitDir, tree, prefix, seen)
+	subs, err := appendSubmodules(tw, workTree, gitDir, tree, prefix, gitAt, seen)
+	if err != nil {
+		return err
+	}
+	if gitAt == "" {
+		return nil
+	}
+	return packRepoGit(tw, workTree, gitDir, tree, prefix, gitAt, absorbed, branch, origin, subs)
 }
 
 func copyGitArchive(tw *tar.Writer, workTree, gitDir, tree, prefix string) error {
@@ -1043,31 +1067,37 @@ type gitlink struct {
 	path string
 }
 
-func appendSubmodules(tw *tar.Writer, workTree, gitDir, tree, prefix string, seen map[string]bool) error {
+type packedSub struct {
+	name string
+	url  string
+}
+
+func appendSubmodules(tw *tar.Writer, workTree, gitDir, tree, prefix, parentGit string, seen map[string]bool) ([]packedSub, error) {
 	links, err := gitlinks(workTree, gitDir, tree)
 	if err != nil || len(links) == 0 {
-		return err
+		return nil, err
 	}
 	commit, subdir := tree, ""
 	if i := strings.Index(tree, ":"); i >= 0 {
 		commit, subdir = tree[:i], tree[i+1:]
 	}
-	names, err := submoduleNames(workTree, gitDir, commit)
+	mods, err := submoduleMods(workTree, gitDir, commit)
 	if err != nil {
-		return err
+		return nil, err
 	}
+	var packed []packedSub
 	for _, link := range links {
 		full := link.path
 		if subdir != "" {
 			full = subdir + "/" + link.path
 		}
-		name, ok := names[full]
+		mod, ok := mods[full]
 		if !ok {
-			return fmt.Errorf("gitlink %s has no .gitmodules entry", full)
+			return nil, fmt.Errorf("gitlink %s has no .gitmodules entry", full)
 		}
-		subGit, err := submoduleGitDir(workTree, gitDir, name)
+		subGit, err := submoduleGitDir(workTree, gitDir, mod.name)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		if _, err := gitOutputOpt("", subGit, "cat-file", "-e", link.sha+"^{commit}"); err != nil {
 			log.Printf("submodule %s commit %s is not present locally; fetching", full, link.sha)
@@ -1076,9 +1106,9 @@ func appendSubmodules(tw *tar.Writer, workTree, gitDir, tree, prefix string, see
 				log.Printf("submodule %s commit %s is not present locally; skipping", full, link.sha)
 				continue
 			}
-			subGit, err = submoduleGitDir(workTree, gitDir, name)
+			subGit, err = submoduleGitDir(workTree, gitDir, mod.name)
 			if err != nil {
-				return err
+				return nil, err
 			}
 			if _, err := gitOutputOpt("", subGit, "cat-file", "-e", link.sha+"^{commit}"); err != nil {
 				log.Printf("submodule %s commit %s is not present locally; skipping", full, link.sha)
@@ -1086,11 +1116,23 @@ func appendSubmodules(tw *tar.Writer, workTree, gitDir, tree, prefix string, see
 			}
 		}
 		log.Printf("submodule %s", full)
-		if err := archiveTree(tw, "", subGit, link.sha, prefix+link.path+"/", seen); err != nil {
-			return err
+		childPrefix := prefix + link.path + "/"
+		childGit, childAbsorbed := childGitPlacement(parentGit, childPrefix, mod.name)
+		if err := archiveTree(tw, "", subGit, link.sha, childPrefix, childGit, childAbsorbed, "", mod.url, seen); err != nil {
+			return nil, err
 		}
+		packed = append(packed, packedSub{name: mod.name, url: mod.url})
 	}
-	return nil
+	return packed, nil
+}
+
+// childGitPlacement puts a submodule git dir where a recursive clone would.
+// Without a superproject git dir, the submodule keeps a standalone .git.
+func childGitPlacement(parentGit, childPrefix, name string) (gitAt string, absorbed bool) {
+	if parentGit == "" {
+		return strings.TrimSuffix(childPrefix, "/") + "/.git", false
+	}
+	return parentGit + "/modules/" + name, true
 }
 
 func gitlinks(workTree, gitDir, tree string) ([]gitlink, error) {
@@ -1116,9 +1158,14 @@ func gitlinks(workTree, gitDir, tree string) ([]gitlink, error) {
 	return links, nil
 }
 
-func submoduleNames(workTree, gitDir, commit string) (map[string]string, error) {
+type submod struct {
+	name string
+	url  string
+}
+
+func submoduleMods(workTree, gitDir, commit string) (map[string]submod, error) {
 	if _, err := gitOutputOpt(workTree, gitDir, "cat-file", "-e", commit+":.gitmodules"); err != nil {
-		return map[string]string{}, nil
+		return map[string]submod{}, nil
 	}
 	out, err := gitOutputBytes(workTree, gitDir, "show", commit+":.gitmodules")
 	if err != nil {
@@ -1127,12 +1174,12 @@ func submoduleNames(workTree, gitDir, commit string) (map[string]string, error) 
 	return parseGitmodules(string(out)), nil
 }
 
-func parseGitmodules(data string) map[string]string {
-	pathToName := map[string]string{}
-	var name, path string
+func parseGitmodules(data string) map[string]submod {
+	mods := map[string]submod{}
+	var name, path, url string
 	flush := func() {
 		if name != "" && path != "" {
-			pathToName[path] = name
+			mods[path] = submod{name: name, url: url}
 		}
 	}
 	for _, line := range strings.Split(data, "\n") {
@@ -1140,17 +1187,368 @@ func parseGitmodules(data string) map[string]string {
 		if strings.HasPrefix(trim, `[submodule "`) && strings.HasSuffix(trim, `"]`) {
 			flush()
 			name = trim[len(`[submodule "`) : len(trim)-2]
-			path = ""
+			path, url = "", ""
 			continue
 		}
 		key, val, ok := strings.Cut(trim, "=")
-		if !ok || strings.TrimSpace(key) != "path" {
+		if !ok {
 			continue
 		}
-		path = strings.TrimSpace(val)
+		key = strings.TrimSpace(key)
+		val = strings.TrimSpace(val)
+		if len(val) >= 2 && val[0] == '"' && val[len(val)-1] == '"' {
+			val = val[1 : len(val)-1]
+		}
+		switch key {
+		case "path":
+			path = val
+		case "url":
+			url = val
+		}
 	}
 	flush()
-	return pathToName
+	return mods
+}
+
+// packRepoGit adds a sanitized git directory for tree at gitAt.
+// Objects are only those reachable from the commit. Refs are that commit
+// (and, when branch is set, the branch pointing at it) plus tags that point
+// into the same history. Reflogs and remotes are dropped, then git gc runs.
+func packRepoGit(tw *tar.Writer, workTree, gitDir, tree, prefix, gitAt string, absorbed bool, branch, origin string, subs []packedSub) error {
+	if strings.Contains(tree, ":") {
+		return fmt.Errorf("git history for %s is not a commit", tree)
+	}
+	sha, err := gitOutputOpt(workTree, gitDir, "rev-parse", "--verify", tree+"^{commit}")
+	if err != nil {
+		return err
+	}
+	dest, err := os.MkdirTemp("", "sfosbuild-git-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(dest)
+	if err := materializeHistory(dest, repoPath(workTree, gitDir), sha, branch); err != nil {
+		return err
+	}
+	worktree := ""
+	if absorbed {
+		worktree, err = archiveRel(gitAt, strings.TrimSuffix(prefix, "/"))
+		if err != nil {
+			return err
+		}
+	}
+	if err := writeRepoConfig(filepath.Join(dest, ".git", "config"), worktree, origin, subs); err != nil {
+		return err
+	}
+	mod := commitTime(dest, "", "HEAD")
+	if err := addTreeToTar(tw, filepath.Join(dest, ".git"), gitAt, mod); err != nil {
+		return err
+	}
+	if !absorbed {
+		return nil
+	}
+	rel, err := archiveRel(strings.TrimSuffix(prefix, "/"), gitAt)
+	if err != nil {
+		return err
+	}
+	body := "gitdir: " + rel + "\n"
+	return writeTarBytes(tw, strings.TrimSuffix(prefix, "/")+"/.git", 0644, mod, []byte(body))
+}
+
+func repoPath(workTree, gitDir string) string {
+	if gitDir != "" {
+		return gitDir
+	}
+	return workTree
+}
+
+// headBranch is the branch HEAD is on, or "" when HEAD is detached.
+func headBranch(workTree, gitDir string) (string, error) {
+	out, err := gitOutputOpt(workTree, gitDir, "symbolic-ref", "--quiet", "--short", "HEAD")
+	if err != nil {
+		var exit *exec.ExitError
+		if errors.As(err, &exit) && exit.ExitCode() == 1 {
+			return "", nil
+		}
+		return "", err
+	}
+	return out, nil
+}
+
+// materializeHistory builds a repo at dest whose only history is sha.
+// branch empty leaves HEAD detached. Tags merged into sha are kept.
+func materializeHistory(dest, src, sha, branch string) error {
+	if err := gitRunIsolated("", "", "init", "-q", "-b", "sfosbuild-init", dest); err != nil {
+		return err
+	}
+	// HEAD must not point at the ref we fetch into.
+	if err := gitRunIsolated(dest, "", "symbolic-ref", "HEAD", "refs/sfosbuild/pending"); err != nil {
+		return err
+	}
+	ref := "refs/heads/sfosbuild-export"
+	if branch != "" {
+		ref = "refs/heads/" + branch
+	}
+	tags, err := mergedTags(src, sha)
+	if err != nil {
+		return err
+	}
+	tags = omitCaseConflicts([]string{ref}, tags)
+	specs := make([]string, 0, 1+len(tags))
+	specs = append(specs, sha+":"+ref)
+	for _, tag := range tags {
+		specs = append(specs, tag+":"+tag)
+	}
+	if err := fetchRefs(dest, src, specs); err != nil {
+		if !caseConflictFetch(err) {
+			return err
+		}
+		if err := fetchRefs(dest, src, []string{sha + ":" + ref}); err != nil {
+			return err
+		}
+		for _, tag := range tags {
+			if err := fetchRefs(dest, src, []string{tag + ":" + tag}); err != nil {
+				if caseConflictFetch(err) {
+					log.Printf("skip %s: case conflict", tag)
+					continue
+				}
+				return err
+			}
+		}
+	}
+	got, err := gitOutputIsolated(dest, "", "rev-parse", "--verify", ref)
+	if err != nil {
+		return err
+	}
+	if got != sha {
+		return fmt.Errorf("fetched %s, want %s", got, sha)
+	}
+	if branch != "" {
+		if err := gitRunIsolated(dest, "", "symbolic-ref", "HEAD", ref); err != nil {
+			return err
+		}
+	} else if err := os.WriteFile(filepath.Join(dest, ".git", "HEAD"), []byte(sha+"\n"), 0644); err != nil {
+		return err
+	}
+	if err := gitRunIsolated(dest, "", "read-tree", "HEAD"); err != nil {
+		return err
+	}
+	if branch == "" {
+		if err := gitRunIsolated(dest, "", "update-ref", "-d", ref); err != nil {
+			return err
+		}
+	}
+	if err := gitRunIsolated(dest, "", "reflog", "expire", "--expire=now", "--all"); err != nil {
+		return err
+	}
+	dropRepoMeta(dest)
+	if err := gitRunIsolated(dest, "", "gc", "--prune=now", "-q"); err != nil {
+		return err
+	}
+	dropRepoMeta(dest)
+	if _, err := os.Stat(filepath.Join(dest, ".git", "objects", "info", "alternates")); err == nil {
+		return fmt.Errorf("embedded git still uses alternates")
+	}
+	return nil
+}
+
+func fetchRefs(dest, src string, refspecs []string) error {
+	args := []string{"-c", "submodule.recurse=false", "-c", "fetch.recurseSubmodules=false",
+		"fetch", "-q", "--update-shallow", "--no-tags", "--no-recurse-submodules", src}
+	args = append(args, refspecs...)
+	return gitRunIsolated(dest, "", args...)
+}
+
+// omitCaseConflicts drops refs that cannot sit beside kept on a
+// case-insensitive filesystem. The first spelling wins.
+func omitCaseConflicts(kept, refs []string) []string {
+	have := append([]string{}, kept...)
+	var out []string
+	for _, ref := range refs {
+		if refConflicts(ref, have) {
+			log.Printf("skip %s: case conflict", ref)
+			continue
+		}
+		have = append(have, ref)
+		out = append(out, ref)
+	}
+	return out
+}
+
+func refConflicts(ref string, have []string) bool {
+	for _, k := range have {
+		if refsCaseConflict(ref, k) {
+			return true
+		}
+	}
+	return false
+}
+
+func refsCaseConflict(a, b string) bool {
+	a = strings.ToLower(a)
+	b = strings.ToLower(b)
+	if a == b {
+		return true
+	}
+	return strings.HasPrefix(a, b+"/") || strings.HasPrefix(b, a+"/")
+}
+
+func caseConflictFetch(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "only differ in casing")
+}
+
+func dropRepoMeta(dest string) {
+	os.RemoveAll(filepath.Join(dest, ".git", "logs"))
+	os.Remove(filepath.Join(dest, ".git", "FETCH_HEAD"))
+	os.Remove(filepath.Join(dest, ".git", "ORIG_HEAD"))
+}
+
+// mergedTags lists tags whose commits are ancestors of sha, including sha.
+// src is either a work tree or a git directory.
+func mergedTags(src, sha string) ([]string, error) {
+	out, err := gitOutputAtRepo(src, "for-each-ref", "--merged", sha, "--format=%(refname)", "refs/tags")
+	if err != nil {
+		return nil, err
+	}
+	var tags []string
+	for _, line := range strings.Split(out, "\n") {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "refs/tags/") {
+			tags = append(tags, line)
+		}
+	}
+	sort.Strings(tags)
+	return tags, nil
+}
+
+func writeRepoConfig(path, worktree, origin string, subs []packedSub) error {
+	var b strings.Builder
+	b.WriteString("[core]\n")
+	b.WriteString("\trepositoryformatversion = 0\n")
+	// git archive applies tar.umask (default 0002), so extracted files are
+	// 0664/0775 while the index still records 0644/0755.
+	b.WriteString("\tfilemode = false\n")
+	b.WriteString("\tbare = false\n")
+	b.WriteString("\tlogallrefupdates = true\n")
+	if worktree != "" {
+		fmt.Fprintf(&b, "\tworktree = %s\n", configValue(worktree))
+	}
+	if origin != "" {
+		b.WriteString("[remote \"origin\"]\n")
+		fmt.Fprintf(&b, "\turl = %s\n", configValue(origin))
+		b.WriteString("\tfetch = +refs/heads/*:refs/remotes/origin/*\n")
+	}
+	sorted := append([]packedSub(nil), subs...)
+	sort.Slice(sorted, func(i, j int) bool { return sorted[i].name < sorted[j].name })
+	for _, s := range sorted {
+		fmt.Fprintf(&b, "[submodule %s]\n", quoteSubsection(s.name))
+		if s.url != "" {
+			fmt.Fprintf(&b, "\turl = %s\n", configValue(s.url))
+		}
+		b.WriteString("\tactive = true\n")
+	}
+	return os.WriteFile(path, []byte(b.String()), 0644)
+}
+
+func quoteSubsection(s string) string {
+	return `"` + strings.NewReplacer(`\`, `\\`, `"`, `\"`).Replace(s) + `"`
+}
+
+func configValue(s string) string {
+	if s == "" || strings.ContainsAny(s, " \t#;\"'\\") || strings.Contains(s, "\n") {
+		return `"` + strings.NewReplacer(`\`, `\\`, `"`, `\"`).Replace(s) + `"`
+	}
+	return s
+}
+
+func archiveRel(base, target string) (string, error) {
+	rel, err := filepath.Rel(base, target)
+	if err != nil {
+		return "", err
+	}
+	return filepath.ToSlash(rel), nil
+}
+
+func commitTime(workTree, gitDir, rev string) time.Time {
+	s, err := gitOutputIsolated(workTree, gitDir, "log", "-1", "--format=%ct", rev)
+	if err != nil {
+		return time.Unix(0, 0)
+	}
+	sec, err := strconv.ParseInt(s, 10, 64)
+	if err != nil {
+		return time.Unix(0, 0)
+	}
+	return time.Unix(sec, 0)
+}
+
+func addTreeToTar(tw *tar.Writer, src, prefix string, mod time.Time) error {
+	return filepath.Walk(src, func(path string, info os.FileInfo, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(src, path)
+		if err != nil {
+			return err
+		}
+		name := prefix
+		if rel != "." {
+			name = prefix + "/" + filepath.ToSlash(rel)
+		}
+		mode := info.Mode()
+		switch {
+		case mode.IsDir():
+			return writeTarHeader(tw, tarEntry(name+"/", 0755, mod, 0, tar.TypeDir))
+		case mode&os.ModeSymlink != 0:
+			target, err := os.Readlink(path)
+			if err != nil {
+				return err
+			}
+			hdr := tarEntry(name, int64(mode.Perm()), mod, 0, tar.TypeSymlink)
+			hdr.Linkname = target
+			return writeTarHeader(tw, hdr)
+		case mode.IsRegular():
+			hdr := tarEntry(name, int64(mode.Perm()), mod, info.Size(), tar.TypeReg)
+			f, err := os.Open(path)
+			if err != nil {
+				return err
+			}
+			defer f.Close()
+			if err := writeTarHeader(tw, hdr); err != nil {
+				return err
+			}
+			_, err = io.Copy(tw, f)
+			return err
+		default:
+			return nil
+		}
+	})
+}
+
+func writeTarBytes(tw *tar.Writer, name string, mode int64, mod time.Time, body []byte) error {
+	hdr := tarEntry(name, mode, mod, int64(len(body)), tar.TypeReg)
+	if err := writeTarHeader(tw, hdr); err != nil {
+		return err
+	}
+	_, err := tw.Write(body)
+	return err
+}
+
+func tarEntry(name string, mode int64, mod time.Time, size int64, typeflag byte) *tar.Header {
+	return &tar.Header{
+		Name:     name,
+		Mode:     mode,
+		Uid:      0,
+		Gid:      0,
+		Uname:    "root",
+		Gname:    "root",
+		ModTime:  mod,
+		Size:     size,
+		Typeflag: typeflag,
+	}
+}
+
+func writeTarHeader(tw *tar.Writer, hdr *tar.Header) error {
+	return tw.WriteHeader(hdr)
 }
 
 // fetchSubmodule clones path at the commit the superproject records.
@@ -1217,6 +1615,60 @@ func bzip2File(src, dst string) error {
 		return fmt.Errorf("bzip2: %w", err)
 	}
 	return nil
+}
+
+func isolatedGitEnv() []string {
+	env := make([]string, 0, len(os.Environ())+8)
+	for _, e := range os.Environ() {
+		k, _, ok := strings.Cut(e, "=")
+		if !ok || strings.HasPrefix(k, "GIT_") {
+			continue
+		}
+		env = append(env, e)
+	}
+	return append(env,
+		"GIT_CONFIG_NOSYSTEM=1",
+		"GIT_CONFIG_GLOBAL="+os.DevNull,
+		"GIT_CONFIG_SYSTEM="+os.DevNull,
+		"GIT_TERMINAL_PROMPT=0",
+		"GIT_CONFIG_COUNT=2",
+		"GIT_CONFIG_KEY_0=init.defaultBranch",
+		"GIT_CONFIG_VALUE_0=main",
+		"GIT_CONFIG_KEY_1=advice.defaultBranchName",
+		"GIT_CONFIG_VALUE_1=false",
+	)
+}
+
+func gitRunIsolated(workTree, gitDir string, args ...string) error {
+	cmd := gitCmd(workTree, gitDir, args...)
+	cmd.Env = isolatedGitEnv()
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		msg := strings.TrimSpace(string(out))
+		if msg == "" {
+			return err
+		}
+		return fmt.Errorf("%s", msg)
+	}
+	return nil
+}
+
+func gitOutputIsolated(workTree, gitDir string, args ...string) (string, error) {
+	cmd := gitCmd(workTree, gitDir, args...)
+	cmd.Env = isolatedGitEnv()
+	out, err := cmd.Output()
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(string(out)), nil
+}
+
+// gitOutputAtRepo runs git against a work tree or a bare git directory.
+func gitOutputAtRepo(repo string, args ...string) (string, error) {
+	if st, err := os.Stat(filepath.Join(repo, "HEAD")); err == nil && !st.IsDir() {
+		return gitOutputIsolated("", repo, args...)
+	}
+	return gitOutputIsolated(repo, "", args...)
 }
 
 func gitCmd(workTree, gitDir string, args ...string) *exec.Cmd {

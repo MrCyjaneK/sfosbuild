@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"testing"
@@ -672,8 +673,256 @@ func TestGitArchive(t *testing.T) {
 	if !names["demo-1.0/main.c"] {
 		t.Fatalf("missing source: %v", names)
 	}
+	if !names["demo-1.0/.git/HEAD"] {
+		t.Fatalf("missing .git: %v", names)
+	}
 	if names["demo-1.0/Makefile"] || names["demo-1.0/harbour-speedtest"] {
 		t.Fatalf("archive includes build output: %v", names)
+	}
+}
+
+func TestGitArchiveHistory(t *testing.T) {
+	dir := t.TempDir()
+	run := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		cmd.Env = testGitEnv()
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("%v: %s", args, out)
+		}
+	}
+	out := func(args ...string) string {
+		t.Helper()
+		return gitOut(t, dir, args...)
+	}
+	run("init", "-q", "-b", "main")
+	if err := os.WriteFile(filepath.Join(dir, "main.c"), []byte("int main(){return 0;}\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	run("add", "main.c")
+	run("commit", "-qm", "init")
+	if err := os.WriteFile(filepath.Join(dir, "main.c"), []byte("int main(){return 1;}\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	run("add", "main.c")
+	run("commit", "-qm", "second")
+	run("tag", "-a", "v1", "-m", "v1")
+	run("checkout", "-q", "-b", "other")
+	if err := os.WriteFile(filepath.Join(dir, "other.c"), []byte("nope\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	run("add", "other.c")
+	run("commit", "-qm", "side")
+	run("tag", "side")
+	run("checkout", "-q", "main")
+	if err := os.WriteFile(filepath.Join(dir, "dirty.txt"), []byte("dirty\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	head := out("rev-parse", "HEAD")
+	side := out("rev-parse", "side^{commit}")
+	status := out("status", "--porcelain")
+
+	tarPath, cleanup, err := writeGitArchive(dir, "demo", "1.0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+	if got := out("rev-parse", "HEAD"); got != head {
+		t.Fatalf("HEAD changed: %s -> %s", head, got)
+	}
+	if got := out("status", "--porcelain"); got != status {
+		t.Fatalf("status changed:\n%s\n->\n%s", status, got)
+	}
+
+	root := extractArchiveRoot(t, tarPath)
+	if got := gitOut(t, root, "rev-parse", "HEAD"); got != head {
+		t.Fatalf("archived HEAD %s, want %s", got, head)
+	}
+	if got := gitOut(t, root, "status", "--porcelain"); got != "" {
+		t.Fatalf("archived status:\n%s", got)
+	}
+	if got := gitOut(t, root, "describe", "--tags"); got != "v1" {
+		t.Fatalf("describe %s", got)
+	}
+	if got := gitOut(t, root, "rev-list", "--count", "HEAD"); got != "2" {
+		t.Fatalf("rev-list count %s", got)
+	}
+	if gitAtOk(t, root, "cat-file", "-e", side) {
+		t.Fatal("archive contains the other branch")
+	}
+	refs := gitOut(t, root, "show-ref")
+	if strings.Contains(refs, "refs/remotes/") || strings.Contains(refs, "refs/heads/other") || strings.Contains(refs, "refs/tags/side") {
+		t.Fatalf("refs:\n%s", refs)
+	}
+	if !strings.Contains(refs, "refs/heads/main") || !strings.Contains(refs, "refs/tags/v1") {
+		t.Fatalf("refs:\n%s", refs)
+	}
+	cfg, err := os.ReadFile(filepath.Join(root, ".git", "config"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(cfg, []byte("[remote")) || bytes.Contains(cfg, []byte(dir)) {
+		t.Fatalf("config:\n%s", cfg)
+	}
+	if _, err := os.Stat(filepath.Join(root, ".git", "logs")); !os.IsNotExist(err) {
+		t.Fatalf("reflog present: %v", err)
+	}
+	gitOut(t, root, "fsck", "--full")
+}
+
+func TestOmitCaseConflicts(t *testing.T) {
+	got := omitCaseConflicts([]string{"refs/heads/main"}, []string{
+		"refs/tags/V9",
+		"refs/tags/v1",
+		"refs/tags/v9",
+		"refs/tags/v1/extra",
+	})
+	want := []string{"refs/tags/V9", "refs/tags/v1"}
+	if strings.Join(got, "\n") != strings.Join(want, "\n") {
+		t.Fatalf("got %v want %v", got, want)
+	}
+}
+
+func TestGitArchiveCaseCollidingTags(t *testing.T) {
+	dir := t.TempDir()
+	run := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		cmd.Env = testGitEnv()
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("%v: %s", args, out)
+		}
+	}
+	run("init", "-q", "-b", "main")
+	if err := os.WriteFile(filepath.Join(dir, "main.c"), []byte("a\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	run("add", "main.c")
+	run("commit", "-qm", "first")
+	if err := os.WriteFile(filepath.Join(dir, "main.c"), []byte("b\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	run("add", "main.c")
+	run("commit", "-qm", "second")
+	run("tag", "v9")
+	head := gitOut(t, dir, "rev-parse", "HEAD")
+	run("checkout", "-q", "-b", "other")
+	if err := os.WriteFile(filepath.Join(dir, "other.c"), []byte("nope\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	run("add", "other.c")
+	run("commit", "-qm", "side")
+	side := gitOut(t, dir, "rev-parse", "HEAD")
+	run("checkout", "-q", "main")
+	run("pack-refs", "--all")
+	addPackedRef(t, filepath.Join(dir, ".git", "packed-refs"), head, "refs/tags/V9")
+
+	tarPath, cleanup, err := writeGitArchive(dir, "demo", "1.0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+
+	root := extractArchiveRoot(t, tarPath)
+	if got := gitOut(t, root, "rev-parse", "HEAD"); got != head {
+		t.Fatalf("archived HEAD %s, want %s", got, head)
+	}
+	if got := gitOut(t, root, "status", "--porcelain"); got != "" {
+		t.Fatalf("archived status:\n%s", got)
+	}
+	if gitAtOk(t, root, "cat-file", "-e", side) {
+		t.Fatal("archive contains the other branch")
+	}
+	refs := gitOut(t, root, "show-ref")
+	if hasPackedRef(refs, "refs/tags/V9") == hasPackedRef(refs, "refs/tags/v9") {
+		t.Fatalf("expected one tag casing:\n%s", refs)
+	}
+	gitOut(t, root, "fsck", "--full")
+}
+
+func hasPackedRef(refs, name string) bool {
+	for _, line := range strings.Split(refs, "\n") {
+		if strings.HasSuffix(line, " "+name) {
+			return true
+		}
+	}
+	return false
+}
+
+func addPackedRef(t *testing.T, path, sha, ref string) {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var lines []string
+	for _, line := range strings.Split(string(data), "\n") {
+		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, "^") {
+			continue
+		}
+		lines = append(lines, line)
+	}
+	lines = append(lines, sha+" "+ref)
+	sort.Slice(lines, func(i, j int) bool {
+		return strings.SplitN(lines[i], " ", 2)[1] < strings.SplitN(lines[j], " ", 2)[1]
+	})
+	var b strings.Builder
+	b.WriteString("# pack-refs with: peeled fully-peeled sorted\n")
+	for _, line := range lines {
+		b.WriteString(line)
+		b.WriteByte('\n')
+	}
+	if err := os.WriteFile(path, []byte(b.String()), 0644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestGitArchiveShallowHistory(t *testing.T) {
+	t.Setenv("GIT_CONFIG_COUNT", "1")
+	t.Setenv("GIT_CONFIG_KEY_0", "protocol.file.allow")
+	t.Setenv("GIT_CONFIG_VALUE_0", "always")
+
+	root := t.TempDir()
+	src := filepath.Join(root, "src")
+	shallow := filepath.Join(root, "shallow")
+	if err := os.MkdirAll(src, 0755); err != nil {
+		t.Fatal(err)
+	}
+	gitAt(t, src, "", "init", "-q", "-b", "main")
+	if err := os.WriteFile(filepath.Join(src, "main.c"), []byte("a\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	gitAt(t, src, "", "add", "main.c")
+	gitAt(t, src, "", "commit", "-qm", "first")
+	first := gitOut(t, src, "rev-parse", "HEAD")
+	if err := os.WriteFile(filepath.Join(src, "main.c"), []byte("b\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	gitAt(t, src, "", "add", "main.c")
+	gitAt(t, src, "", "commit", "-qm", "second")
+	gitAt(t, root, "", "clone", "-q", "--depth", "1", "file://"+src, shallow)
+
+	tarPath, cleanup, err := writeGitArchive(shallow, "demo", "1.0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+
+	extracted := extractArchiveRoot(t, tarPath)
+	if got := gitOut(t, extracted, "status", "--porcelain"); got != "" {
+		t.Fatalf("archived status:\n%s", got)
+	}
+	if got := gitOut(t, extracted, "rev-list", "--count", "HEAD"); got != "1" {
+		t.Fatalf("rev-list count %s", got)
+	}
+	if gitAtOk(t, extracted, "cat-file", "-e", first) {
+		t.Fatal("shallow archive contains the parent commit")
+	}
+	if _, err := os.Stat(filepath.Join(extracted, ".git", "shallow")); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -791,6 +1040,33 @@ func TestGitArchiveSubmodules(t *testing.T) {
 	if _, ok := files["demo-1.0/dirty.txt"]; ok {
 		t.Fatal("archive includes untracked dirty.txt")
 	}
+
+	extracted := extractArchiveRoot(t, tarPath)
+	if got := gitOut(t, extracted, "status", "--porcelain"); got != "" {
+		t.Fatalf("archived status:\n%s", got)
+	}
+	wantVendor := out(parent, "rev-parse", "HEAD:vendor")
+	if got := gitOut(t, filepath.Join(extracted, "vendor"), "rev-parse", "HEAD"); got != wantVendor {
+		t.Fatalf("vendor HEAD %s, want %s", got, wantVendor)
+	}
+	wantNested := out(vendor, "rev-parse", "HEAD:nested")
+	if got := gitOut(t, filepath.Join(extracted, "vendor", "nested"), "rev-parse", "HEAD"); got != wantNested {
+		t.Fatalf("nested HEAD %s, want %s", got, wantNested)
+	}
+	gitdir, err := os.ReadFile(filepath.Join(extracted, "vendor", "nested", ".git"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(gitdir) != "gitdir: ../../.git/modules/vendor/modules/nested\n" {
+		t.Fatalf("nested .git = %q", gitdir)
+	}
+	cfg, err := os.ReadFile(filepath.Join(extracted, ".git", "modules", "vendor", "modules", "nested", "config"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(cfg, []byte("\tworktree = ../../../../../vendor/nested\n")) {
+		t.Fatalf("nested config:\n%s", cfg)
+	}
 }
 
 func TestGitArchiveFetchesMissingSubmodule(t *testing.T) {
@@ -857,6 +1133,14 @@ func TestGitArchiveFetchesMissingSubmodule(t *testing.T) {
 	}
 	if files["demo-1.0/vendor/leaf.txt"] != "leaf\n" {
 		t.Fatalf("leaf.txt: %q", files["demo-1.0/vendor/leaf.txt"])
+	}
+	extracted := extractArchiveRoot(t, tarPath)
+	if got := gitOut(t, extracted, "status", "--porcelain"); got != "" {
+		t.Fatalf("archived status:\n%s", got)
+	}
+	want := gitOut(t, leaf, "rev-parse", "HEAD")
+	if got := gitOut(t, filepath.Join(extracted, "vendor"), "rev-parse", "HEAD"); got != want {
+		t.Fatalf("vendor HEAD %s, want %s", got, want)
 	}
 }
 
@@ -1009,6 +1293,211 @@ func TestGitArchiveSkipsUnreachableSubmodule(t *testing.T) {
 	if _, ok := files["demo-1.0/vendor/leaf.txt"]; ok {
 		t.Fatal("archive includes a submodule whose commit could not be fetched")
 	}
+}
+
+func TestGitArchiveSubmoduleHistory(t *testing.T) {
+	t.Setenv("GIT_CONFIG_COUNT", "1")
+	t.Setenv("GIT_CONFIG_KEY_0", "protocol.file.allow")
+	t.Setenv("GIT_CONFIG_VALUE_0", "always")
+
+	root := t.TempDir()
+	leaf := filepath.Join(root, "leaf")
+	parent := filepath.Join(root, "parent")
+	git := func(dir string, args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		cmd.Env = testGitEnv()
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git -C %s %v: %s", dir, args, out)
+		}
+	}
+	initRepo := func(dir string) {
+		t.Helper()
+		if err := os.MkdirAll(dir, 0755); err != nil {
+			t.Fatal(err)
+		}
+		git(dir, "init", "-q", "-b", "main")
+	}
+
+	initRepo(leaf)
+	if err := os.WriteFile(filepath.Join(leaf, "leaf.txt"), []byte("leaf\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	git(leaf, "add", "leaf.txt")
+	git(leaf, "commit", "-qm", "leaf")
+	pinned := gitOut(t, leaf, "rev-parse", "HEAD")
+	if err := os.WriteFile(filepath.Join(leaf, "later.txt"), []byte("later\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	git(leaf, "add", "later.txt")
+	git(leaf, "commit", "-qm", "later")
+	later := gitOut(t, leaf, "rev-parse", "HEAD")
+
+	initRepo(parent)
+	if err := os.WriteFile(filepath.Join(parent, "top.txt"), []byte("top\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	git(parent, "add", "top.txt")
+	git(parent, "commit", "-qm", "top")
+	git(parent, "submodule", "add", "--", leaf, "vendor")
+	git(filepath.Join(parent, "vendor"), "checkout", "-q", pinned)
+	git(parent, "add", "vendor")
+	git(parent, "commit", "-qm", "pin")
+	git(parent, "checkout", "-q", "-b", "other")
+	if err := os.WriteFile(filepath.Join(parent, "other.txt"), []byte("other\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	git(parent, "add", "other.txt")
+	git(parent, "commit", "-qm", "other")
+	other := gitOut(t, parent, "rev-parse", "HEAD")
+	git(parent, "checkout", "-q", "main")
+	// The submodule clone still has the later commit. The archive must not.
+	git(filepath.Join(parent, "vendor"), "cat-file", "-e", later)
+
+	tarPath, cleanup, err := writeGitArchive(parent, "demo", "1.0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+
+	extracted := extractArchiveRoot(t, tarPath)
+	if got := gitOut(t, extracted, "status", "--porcelain"); got != "" {
+		t.Fatalf("archived status:\n%s", got)
+	}
+	if got := gitOut(t, filepath.Join(extracted, "vendor"), "rev-parse", "HEAD"); got != pinned {
+		t.Fatalf("vendor HEAD %s, want %s", got, pinned)
+	}
+	if got := gitOut(t, filepath.Join(extracted, "vendor"), "status", "--porcelain"); got != "" {
+		t.Fatalf("vendor status:\n%s", got)
+	}
+	if gitAtOk(t, filepath.Join(extracted, "vendor"), "cat-file", "-e", later) {
+		t.Fatal("submodule git contains a commit after the recorded one")
+	}
+	if gitAtOk(t, extracted, "cat-file", "-e", other) {
+		t.Fatal("archive contains the other branch")
+	}
+	gitdir, err := os.ReadFile(filepath.Join(extracted, "vendor", ".git"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(gitdir) != "gitdir: ../.git/modules/vendor\n" {
+		t.Fatalf("vendor .git = %q", gitdir)
+	}
+	cfg, err := os.ReadFile(filepath.Join(extracted, ".git", "modules", "vendor", "config"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(cfg, []byte("worktree = ../../../vendor\n")) {
+		t.Fatalf("vendor config:\n%s", cfg)
+	}
+	if _, err := os.Stat(filepath.Join(extracted, ".git", "modules", "vendor", "HEAD")); err != nil {
+		t.Fatal(err)
+	}
+	head, err := os.ReadFile(filepath.Join(extracted, ".git", "modules", "vendor", "HEAD"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.HasPrefix(string(head), "ref:") {
+		t.Fatalf("submodule HEAD is not detached: %s", head)
+	}
+	gitOut(t, extracted, "fsck", "--full")
+	gitOut(t, filepath.Join(extracted, "vendor"), "fsck", "--full")
+}
+
+func testGitEnv() []string {
+	env := make([]string, 0, len(os.Environ()))
+	for _, e := range os.Environ() {
+		k, _, ok := strings.Cut(e, "=")
+		if !ok || strings.HasPrefix(k, "GIT_") {
+			continue
+		}
+		env = append(env, e)
+	}
+	return append(env,
+		"GIT_CONFIG_GLOBAL=/dev/null",
+		"GIT_CONFIG_NOSYSTEM=1",
+		"GIT_AUTHOR_NAME=test",
+		"GIT_AUTHOR_EMAIL=test@example.com",
+		"GIT_COMMITTER_NAME=test",
+		"GIT_COMMITTER_EMAIL=test@example.com",
+		"GIT_CONFIG_COUNT=2",
+		"GIT_CONFIG_KEY_0=init.defaultBranch",
+		"GIT_CONFIG_VALUE_0=main",
+		"GIT_CONFIG_KEY_1=protocol.file.allow",
+		"GIT_CONFIG_VALUE_1=always",
+	)
+}
+
+func gitOut(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+	cmd.Env = testGitEnv()
+	b, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git -C %s %v: %s", dir, args, b)
+	}
+	return strings.TrimSpace(string(b))
+}
+
+func gitAtOk(t *testing.T, dir string, args ...string) bool {
+	t.Helper()
+	cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+	cmd.Env = testGitEnv()
+	return cmd.Run() == nil
+}
+
+func extractArchiveRoot(t *testing.T, tarPath string) string {
+	t.Helper()
+	dest := t.TempDir()
+	f, err := os.Open(tarPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	tr := tar.NewReader(bzip2.NewReader(f))
+	for {
+		hdr, err := tr.Next()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		target := filepath.Join(dest, filepath.FromSlash(hdr.Name))
+		switch hdr.Typeflag {
+		case tar.TypeDir:
+			if err := os.MkdirAll(target, 0755); err != nil {
+				t.Fatal(err)
+			}
+		case tar.TypeReg, tar.TypeRegA:
+			if err := os.MkdirAll(filepath.Dir(target), 0755); err != nil {
+				t.Fatal(err)
+			}
+			b, err := io.ReadAll(tr)
+			if err != nil {
+				t.Fatal(err)
+			}
+			mode := os.FileMode(hdr.Mode) & 0777
+			if mode == 0 {
+				mode = 0644
+			}
+			if err := os.WriteFile(target, b, mode); err != nil {
+				t.Fatal(err)
+			}
+		case tar.TypeSymlink:
+			if err := os.MkdirAll(filepath.Dir(target), 0755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(hdr.Linkname, target); err != nil {
+				t.Fatal(err)
+			}
+		case tar.TypeXHeader, tar.TypeXGlobalHeader, tar.TypeGNULongName, tar.TypeGNULongLink:
+		default:
+			t.Fatalf("tar type %q for %s", hdr.Typeflag, hdr.Name)
+		}
+	}
+	return filepath.Join(dest, "demo-1.0")
 }
 
 func rewriteGitmodulesURL(t *testing.T, path, from, to string) {
