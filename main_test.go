@@ -178,6 +178,9 @@ Sources:
 	if got := specField(s, "Version"); got != "0.0.0.2022.aacs" {
 		t.Fatalf("Version=%q", got)
 	}
+	if got := specField("Release: 92 # do not bump it.\n", "Release"); got != "92" {
+		t.Fatalf("Release comment=%q", got)
+	}
 	patched := patchVersion(s, "1.2.3")
 	if specField(patched, "Version") != "1.2.3" {
 		t.Fatalf("patched version %q", specField(patched, "Version"))
@@ -2193,6 +2196,34 @@ func TestPatchRelease(t *testing.T) {
 	}
 	if strings.Count(got, suffix) != 2 {
 		t.Fatalf("suffix count:\n%s", got)
+	}
+
+	commented, err := patchRelease("Release: 92 # do not bump it.\n", suffix)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if commented != "Release: 92."+suffix+" # do not bump it.\n" {
+		t.Fatalf("commented release: %q", commented)
+	}
+	if specField(commented, "Release") != "92."+suffix {
+		t.Fatalf("commented specField %q", specField(commented, "Release"))
+	}
+	spaced, err := patchRelease("Release:        92 # keep\n", suffix)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if spaced != "Release:        92."+suffix+" # keep\n" {
+		t.Fatalf("spaced comment: %q", spaced)
+	}
+	tight, err := patchRelease("Release: 92#nospace\n", suffix)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tight != "Release: 92."+suffix+"#nospace\n" {
+		t.Fatalf("tight comment: %q", tight)
+	}
+	if _, err := patchRelease("Name: demo\nVersion: 1\nRelease: # 1\n", suffix); err == nil {
+		t.Fatal("comment-only Release value should fail")
 	}
 	if specField(got, "Version") != "1.2.3" {
 		t.Fatalf("version %q", specField(got, "Version"))

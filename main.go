@@ -727,10 +727,18 @@ func specField(spec, field string) string {
 			continue
 		}
 		if strings.HasPrefix(strings.ToLower(trim), prefix) {
-			return strings.TrimSpace(trim[len(field)+1:])
+			return specValue(trim[len(field)+1:])
 		}
 	}
 	return ""
+}
+
+// specValue is the tag value with a trailing # comment removed.
+func specValue(s string) string {
+	if i := strings.Index(s, "#"); i >= 0 {
+		s = s[:i]
+	}
+	return strings.TrimSpace(s)
 }
 
 func osReleaseField(content, key string) string {
@@ -805,8 +813,9 @@ func releaseStamp(project, osVersion string) (string, error) {
 	return when + "." + count + "." + osVersion, nil
 }
 
-// patchRelease appends .<suffix> to every Release tag. Comment lines and
-// changelog prose are left alone. A spec with no Release tag is an error.
+// patchRelease appends .<suffix> to every Release tag. A trailing # comment
+// stays after the stamped value. Comment lines and changelog prose are left
+// alone. A spec with no Release tag is an error.
 func patchRelease(spec, suffix string) (string, error) {
 	lines := strings.Split(spec, "\n")
 	found := false
@@ -820,12 +829,17 @@ func patchRelease(spec, suffix string) (string, error) {
 		}
 		idx := strings.Index(strings.ToLower(line), "release:")
 		rest := line[idx+len("release:"):]
-		val := strings.TrimSpace(rest)
+		body, comment := rest, ""
+		if hash := strings.Index(rest, "#"); hash >= 0 {
+			body, comment = rest[:hash], rest[hash:]
+		}
+		val := strings.TrimSpace(body)
 		if val == "" {
 			continue
 		}
-		pad := rest[:len(rest)-len(strings.TrimLeft(rest, " \t"))]
-		lines[i] = line[:idx+len("release:")] + pad + val + "." + suffix
+		pad := body[:len(body)-len(strings.TrimLeft(body, " \t"))]
+		gap := body[len(pad)+len(val):]
+		lines[i] = line[:idx+len("release:")] + pad + val + "." + suffix + gap + comment
 		found = true
 	}
 	if !found {
