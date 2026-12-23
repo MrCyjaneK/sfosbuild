@@ -21,7 +21,7 @@ Usage:
 
 The package argument is one spectacle yaml or rpm spec, not the repository directory. A file inside `rpm/` packages the directory that contains `rpm/`. Any other file packages the directory that contains it. `shell` installs that package's BuildRequires into the image, then opens a shell or runs the command there.
 
-`--in-place` is the same working-tree rpmbuild deploy already uses. Run `make clean` and `make distclean` in the project first so a previous architecture's build cache is not packaged. Deploy installs the package it built.
+`deploy` builds from git `HEAD` the same way `build` does, then installs the RPMs. Pass `--in-place` to deploy or build the working tree with `rpmbuild --build-in-place`. Run `make clean` and `make distclean` in the project first so a previous architecture's build cache is not packaged.
 
 With `--stamp`, the built release is `<spec release>.<committer YYYYMMDDHHMMSS UTC>.<rev-list count>.<sfos version>`. `SFOSBUILD_RELEASE_COMMIT` selects the commit. The default commit is `HEAD`. The sfos version is the version this build targets, so a rebuild of the same commit for a newer OS compares newer and updates the package built before. Without the flag, `Release` is unchanged.
 

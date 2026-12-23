@@ -165,7 +165,6 @@ func runDeploy(args []string) error {
 	log.Printf("%s is %s %s", userHost, arch, version)
 	cfg.Version = version
 	cfg.Arches = []string{arch}
-	cfg.InPlace = true
 	if err := runBuild(cfg); err != nil {
 		return err
 	}
@@ -225,8 +224,9 @@ Workspace:
 
 Commands:
   build (default)  Package a project with specify + rpmbuild
-  deploy           ssh uname -m and /etc/os-release, build, install the RPMs for that architecture
+  deploy           ssh uname -m and /etc/os-release, build from git HEAD, install the RPMs for that architecture
                    device ~/.sfosbuild-os-version (x.x.x.x) overrides the probed OS version
+                   --in-place builds the working tree instead
   shell            docker run -i -t -v ~/.cache/simplybs:~/.cache/simplybs -v $wd:$wd -v m_root:/root -w $PWD
                    Installs the package BuildRequires into the same cached image layer build uses, then starts there.
                    No command -> interactive sh -i. Rebuilds the image if hooks or build requires changed.
@@ -275,9 +275,10 @@ sudo, and runs rpmbuild or the shell command as that user.
 The rootfs for a version is installed from the public release repositories
 (jolla, hotfixes, sdk, adaptation-common), not from a Platform SDK target
 tarball.
---in-place and deploy use
-rpmbuild --build-in-place on the working tree. Drop the previous arch's
-build tree first (make clean and make distclean) so that cache is not packaged.
+--in-place uses rpmbuild --build-in-place on the working tree. Drop the
+previous arch's build tree first (make clean and make distclean) so that
+cache is not packaged. deploy packs git HEAD as Source0 unless --in-place
+is set.
 Images are tagged <prefix>_<workspace>:<version>-<arch>, where
 <workspace> is the directory that contains .sfosbuild/.
 `)
@@ -1808,15 +1809,16 @@ func prepareStage(pkgPath, meta, name, version, sourceTar, releaseSuffix string)
 var sourceTag = regexp.MustCompile(`(?i)^(source|patch)[0-9]*\s*:\s*(\S+)`)
 
 // declaredSources lists Source and Patch files named by a spec or spectacle yaml.
-// The generated %{name}-%{version} tarball is not included.
+// The %{name}-%{version} package tarball is not included, whatever compression
+// the spec names. build writes that archive as .tar.bz2; in-place leaves the
+// spec's original Source0 name in place.
 func declaredSources(meta, name, version string) []string {
-	generated := name + "-" + version + ".tar.bz2"
 	var out []string
 	seen := map[string]bool{}
 	section := ""
 	add := func(raw string) {
 		base := sourceFileName(raw, name, version)
-		if base == "" || base == generated || seen[base] {
+		if base == "" || isPackageArchive(base, name, version) || seen[base] {
 			return
 		}
 		seen[base] = true
@@ -1850,6 +1852,26 @@ func declaredSources(meta, name, version string) []string {
 		section = ""
 	}
 	return out
+}
+
+// isPackageArchive reports whether base is the %{name}-%{version} tarball
+// named by Source0. Compression may be .tar.bz2 or any suffix rewriteArchiveSuffix
+// knows, including the .tar.gz this spec still uses before a git-archive build.
+func isPackageArchive(base, name, version string) bool {
+	prefix := name + "-" + version
+	if base == prefix+".tar.bz2" {
+		return true
+	}
+	if !strings.HasPrefix(base, prefix) {
+		return false
+	}
+	suf := base[len(prefix):]
+	for _, a := range archiveSuffixes {
+		if strings.EqualFold(suf, a) {
+			return true
+		}
+	}
+	return false
 }
 
 func sourceFileName(raw, name, version string) string {

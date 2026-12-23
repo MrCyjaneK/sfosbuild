@@ -385,6 +385,54 @@ Source3:        https://example.com/upstream.tar.gz
 	}
 }
 
+func TestIsPackageArchive(t *testing.T) {
+	if !isPackageArchive("valhalla-lite-3.4.0.tar.gz", "valhalla-lite", "3.4.0") {
+		t.Fatal("tar.gz Source0")
+	}
+	if !isPackageArchive("valhalla-lite-3.4.0.tar.bz2", "valhalla-lite", "3.4.0") {
+		t.Fatal("tar.bz2 Source0")
+	}
+	if isPackageArchive("extra.tar.gz", "valhalla-lite", "3.4.0") {
+		t.Fatal("unrelated archive")
+	}
+	if isPackageArchive("libvalhalla.pc", "valhalla-lite", "3.4.0") {
+		t.Fatal("non-archive source")
+	}
+}
+
+func TestPrepareStageGzipSource0(t *testing.T) {
+	dir := t.TempDir()
+	rpm := filepath.Join(dir, "rpm")
+	if err := os.MkdirAll(rpm, 0755); err != nil {
+		t.Fatal(err)
+	}
+	spec := "Name: valhalla-lite\nVersion: 3.4.0\nSource: %{name}-%{version}.tar.gz\nSource1: libvalhalla.pc\nPatch0: 0001-drop-cmake-required-version-to-3.8.patch\n"
+	specPath := filepath.Join(rpm, "valhalla-lite-devel.spec")
+	if err := os.WriteFile(specPath, []byte(spec), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(rpm, "libvalhalla.pc"), []byte("pc"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(rpm, "0001-drop-cmake-required-version-to-3.8.patch"), []byte("patch"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	top, _, cleanup, err := prepareStage(specPath, spec, "valhalla-lite", "3.4.0", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+	if _, err := os.Stat(filepath.Join(top, "SOURCES", "libvalhalla.pc")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(top, "SOURCES", "0001-drop-cmake-required-version-to-3.8.patch")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(top, "SOURCES", "valhalla-lite-3.4.0.tar.gz")); err == nil {
+		t.Fatal("package tar.gz should not be required next to the spec")
+	}
+}
+
 func TestPrepareStageRewritesSource0(t *testing.T) {
 	dir := t.TempDir()
 	archive := filepath.Join(dir, "demo-1.0.tar.bz2")
@@ -464,17 +512,25 @@ func TestPrepareStageRewritesSource0(t *testing.T) {
 		t.Fatal("should not stage the upstream archive name")
 	}
 
-	// In-place builds do not pack a tarball, so the upstream Source0 name stays.
+	// In-place builds do not pack a tarball. Source0 is the package archive,
+	// so the spec's original compression is not required next to the spec.
 	top, _, cleanup, err = prepareStage(specPath, spec, "ffmpeg", "8.1.2", "", "")
-	if err == nil {
-		cleanup()
-		t.Fatal("in-place should still require the named Source0 file")
+	if err != nil {
+		t.Fatal(err)
 	}
-	if cleanup != nil {
-		cleanup()
+	defer cleanup()
+	if _, err := os.Stat(filepath.Join(top, "SOURCES", "enable_decoders")); err != nil {
+		t.Fatal(err)
 	}
-	if !strings.Contains(err.Error(), "ffmpeg-8.1.2.tar.xz") {
-		t.Fatalf("error %v", err)
+	if _, err := os.Stat(filepath.Join(top, "SOURCES", "ffmpeg-8.1.2.tar.xz")); err == nil {
+		t.Fatal("in-place should not require the package archive")
+	}
+	staged, err := os.ReadFile(filepath.Join(top, "SPECS", "ffmpeg.spec"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(staged), "Source0: %{name}-%{version}.tar.xz\n") {
+		t.Fatalf("in-place should keep the spec Source0 name:\n%s", staged)
 	}
 }
 
@@ -1982,6 +2038,16 @@ func TestParseDeployArgs(t *testing.T) {
 	}
 	if cfg.Output != filepath.Join(dir, "rpms") {
 		t.Fatalf("output %s", cfg.Output)
+	}
+	if cfg.InPlace {
+		t.Fatal("deploy should pack git HEAD unless --in-place is set")
+	}
+	cfg, _, err = parseDeployArgs([]string{"--in-place", "defaultuser@192.168.1.177", yamlPath})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.InPlace {
+		t.Fatal("deploy --in-place")
 	}
 	if _, _, err := parseDeployArgs([]string{"nohost", yamlPath}); err == nil {
 		t.Fatal("expected user@host error")
